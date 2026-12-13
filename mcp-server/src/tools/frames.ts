@@ -508,9 +508,13 @@ export function registerFrameTools(server: McpServer): void {
       layer: layerHandleSchema.describe("Layer index, ID, or name to tween (defaults to active layer)"),
       dx: coerceInt().default(0).describe("Total horizontal offset to interpolate across frames"),
       dy: coerceInt().default(0).describe("Total vertical offset to interpolate across frames"),
+      easing: z
+        .enum(["linear", "ease_in", "ease_out", "ease_in_out"])
+        .default("linear")
+        .describe("Easing curve for in-between interpolation ('linear', 'ease_in', 'ease_out', 'ease_in_out')"),
     },
-    async ({ src_frame, dst_frame, layer, dx, dy }) => {
-      const params: Record<string, unknown> = { src_frame, dst_frame, dx, dy };
+    async ({ src_frame, dst_frame, layer, dx, dy, easing }) => {
+      const params: Record<string, unknown> = { src_frame, dst_frame, dx, dy, easing };
       if (layer !== undefined) params.layer = layer;
       const result = await sendCommand("tween_cel", params);
       return {
@@ -518,7 +522,7 @@ export function registerFrameTools(server: McpServer): void {
           {
             type: "text" as const,
             text: result.success
-              ? `✅ Tweened ${result.data?.tweened_frames} frames on layer ${result.data?.layer} (dx: ${dx}, dy: ${dy})`
+              ? `✅ Tweened ${result.data?.tweened_frames} frames on layer ${result.data?.layer} (dx: ${dx}, dy: ${dy}, easing: ${result.data?.easing ?? easing})`
               : `❌ ${result.error}`,
           },
         ],
@@ -711,32 +715,51 @@ export function registerFrameTools(server: McpServer): void {
 
   server.tool(
     "export_aseprite_json",
-    "Export a spritesheet PNG along with standardized Aseprite-compatible .json metadata manifest (supported by Unity, Godot, Phaser, Bevy, GameMaker).",
+    "Export a spritesheet PNG along with standardized Aseprite-compatible .json metadata manifest (supported by Unity, Godot, Phaser, Bevy, GameMaker). Supports multi-row grids (columns), nearest-neighbor scaling, padding, anti-bleed extrusion, meta.layers, and optional markers_layer emitting Aseprite meta.slices (pivots/hitboxes/sockets).",
     {
       target_dir: z.string().describe("Directory where the spritesheet PNG and JSON manifest will be saved"),
       base_name: z.string().optional().describe("Base filename prefix (defaults to project name)"),
+      columns: coerceInt(1, 256).optional().describe("Grid column count (defaults to single horizontal strip)"),
+      scale: coerceInt(1, 32).default(1).describe("Nearest-neighbor upscale multiplier (1..32, default: 1)"),
+      padding: coerceInt(0, 16).default(0).describe("Pixel spacing between cells (0..16, default: 0)"),
+      extrude: coerceInt(0, 2).default(0).describe("Edge extrusion margin around each frame (0..2, default: 0)"),
+      markers_layer: layerHandleSchema.optional().describe("Optional marker/hitbox layer (may be hidden) whose colored bounding boxes are exported as Aseprite meta.slices"),
     },
-    async ({ target_dir, base_name }) => {
+    async ({ target_dir, base_name, columns, scale, padding, extrude, markers_layer }) => {
       let safeTargetDir: string;
-      let safeBaseName: string | undefined;
+      let safeBaseName: string;
       try {
         safeTargetDir = resolveSafeDirectory(target_dir, "target_dir");
         if (base_name !== undefined && base_name.trim() !== "") {
           safeBaseName = sanitizeAssetName(base_name, "base_name");
+        } else {
+          const infoRes = await sendCommand("get_canvas_info", {});
+          const rawName = String(infoRes.data?.name ?? "spritesheet");
+          const cleaned = rawName.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+          safeBaseName = sanitizeAssetName(cleaned || "spritesheet", "base_name");
         }
+        resolveSafeOutputFile(`${safeTargetDir}/${safeBaseName}.png`, [".png"], "png_path");
+        resolveSafeOutputFile(`${safeTargetDir}/${safeBaseName}.json`, [".json"], "json_path");
       } catch (err) {
         return { content: [{ type: "text" as const, text: `❌ ${err instanceof Error ? err.message : String(err)}` }] };
       }
 
-      const params: Record<string, unknown> = { target_dir: safeTargetDir };
-      if (safeBaseName !== undefined) params.base_name = safeBaseName;
+      const params: Record<string, unknown> = {
+        target_dir: safeTargetDir,
+        base_name: safeBaseName,
+        scale,
+        padding,
+        extrude,
+      };
+      if (columns !== undefined) params.columns = columns;
+      if (markers_layer !== undefined) params.markers_layer = markers_layer;
       const result = await sendCommand("export_aseprite_json", params);
       return {
         content: [
           {
             type: "text" as const,
             text: result.success
-              ? `✅ Aseprite JSON & Spritesheet exported successfully:\n  PNG: ${result.data?.png_path}\n  JSON: ${result.data?.json_path}\n  Frames: ${result.data?.frames_count}, Tags: ${result.data?.tags_count}`
+              ? `✅ Aseprite JSON & Spritesheet exported successfully:\n  PNG: ${result.data?.png_path} (${result.data?.width}×${result.data?.height} px, ${result.data?.columns}×${result.data?.rows})\n  JSON: ${result.data?.json_path}\n  Frames: ${result.data?.frames_count}, Tags: ${result.data?.tags_count}, Layers: ${result.data?.layers_count ?? 0}, Slices: ${result.data?.slices_count ?? 0}`
               : `❌ ${result.error}`,
           },
         ],

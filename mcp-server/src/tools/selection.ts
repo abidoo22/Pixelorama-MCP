@@ -7,7 +7,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { sendCommand } from "../bridge/pixelorama_client.js";
-import { coerceInt, coerceFloat } from "../utils/schema_helpers.js";
+import { coerceInt, coerceFloat, coerceBool } from "../utils/schema_helpers.js";
 
 export function registerSelectionTools(server: McpServer): void {
   server.tool(
@@ -87,7 +87,7 @@ export function registerSelectionTools(server: McpServer): void {
     {
       color: z.string().describe("Hex color to match (e.g. '#e74c3c')"),
       tolerance: coerceFloat(0, 1).default(0.05).describe("Color match tolerance (0.0 = exact match, 0.2 = loose match)"),
-      contiguous: z.boolean().default(false).describe("If true, only selects contiguous connected pixels from start_x, start_y"),
+      contiguous: coerceBool().default(false).describe("If true, only selects contiguous connected pixels from start_x, start_y"),
       start_x: coerceInt(0).default(0).describe("Starting X position for contiguous flood fill"),
       start_y: coerceInt(0).default(0).describe("Starting Y position for contiguous flood fill"),
     },

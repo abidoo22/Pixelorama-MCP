@@ -8,7 +8,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { sendCommand } from "../bridge/pixelorama_client.js";
-import { coerceInt, coerceFloat, coerceBool, layerHandleSchema } from "../utils/schema_helpers.js";
+import { coerceInt, coerceFloat, coerceBool, safeJsonArray, layerHandleSchema, frameRangeFields } from "../utils/schema_helpers.js";
 
 export function registerColorTools(server: McpServer): void {
   server.tool(
@@ -74,7 +74,7 @@ export function registerColorTools(server: McpServer): void {
 
   server.tool(
     "color_replace",
-    "Replace all pixels of old_color with new_color on the target cel. Invaluable for palette swapping, elemental variants (fire/ice armor), shiny monsters, and skin tone adjustments.",
+    "Replace all pixels of old_color with new_color on one or multiple animation frames (supports frames, from_frame/to_frame, tag, all_frames). Invaluable for palette swapping, elemental variants, and skin tone adjustments.",
     {
       old_color: z.string().describe("Hex color to be replaced (e.g. '#e74c3c')"),
       new_color: z.string().describe("New hex color to replace with (e.g. '#3498db' or '#00000000' for transparency)"),
@@ -85,16 +85,26 @@ export function registerColorTools(server: McpServer): void {
         .default(false)
         .describe("If true, retains each target pixel's existing alpha channel instead of replacing with new_color's alpha (defaults to false)"),
       layer: layerHandleSchema,
-      frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
+      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ old_color, new_color, tolerance, preserve_alpha, layer, frame }) => {
-      const result = await sendCommand("color_replace", { old_color, new_color, tolerance, preserve_alpha, layer, frame });
+    async ({ old_color, new_color, tolerance, preserve_alpha, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
+      const params: Record<string, unknown> = { old_color, new_color, tolerance, preserve_alpha };
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
+      const result = await sendCommand("color_replace", params);
       if (result.success && result.data) {
+        const fp = result.data.frames_processed ?? 1;
         return {
           content: [
             {
               type: "text" as const,
-              text: `✅ Replaced ${result.data.replaced_pixels} pixels from ${old_color} to ${new_color} on [frame:${result.data.frame}, layer:${result.data.layer}]`,
+              text: `✅ Replaced ${result.data.replaced_pixels} pixels from ${old_color} to ${new_color} across ${fp} frame(s) on layer ${result.data.layer}`,
             },
           ],
         };
@@ -105,7 +115,7 @@ export function registerColorTools(server: McpServer): void {
 
   server.tool(
     "adjust_hsv",
-    "Adjust Hue, Saturation, and Brightness/Value on the target cel. Perfect for environmental tints (night/dungeon darkness, poison green glow, frozen blue tint).",
+    "Adjust Hue, Saturation, and Brightness/Value on one or multiple animation frames (supports frames, from_frame/to_frame, tag, all_frames).",
     {
       hue_shift: coerceFloat(-180, 180)
         .default(0)
@@ -117,16 +127,26 @@ export function registerColorTools(server: McpServer): void {
         .default(1.0)
         .describe("Value/Brightness multiplier (0 = black, 1.0 = original, 1.5 = brighter)"),
       layer: layerHandleSchema,
-      frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
+      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ hue_shift, saturation, value, layer, frame }) => {
-      const result = await sendCommand("adjust_hsv", { hue_shift, saturation, value, layer, frame });
+    async ({ hue_shift, saturation, value, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
+      const params: Record<string, unknown> = { hue_shift, saturation, value };
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
+      const result = await sendCommand("adjust_hsv", params);
       if (result.success && result.data) {
+        const fp = result.data.frames_processed ?? 1;
         return {
           content: [
             {
               type: "text" as const,
-              text: `✅ Adjusted HSV on ${result.data.modified_pixels} pixels (Hue: ${hue_shift}°, Sat: ${saturation}x, Val: ${value}x) on [frame:${result.data.frame}, layer:${result.data.layer}]`,
+              text: `✅ Adjusted HSV on ${result.data.modified_pixels} pixels (Hue: ${hue_shift}°, Sat: ${saturation}x, Val: ${value}x) across ${fp} frame(s) on layer ${result.data.layer}`,
             },
           ],
         };
@@ -172,7 +192,7 @@ export function registerColorTools(server: McpServer): void {
       width: coerceInt(1).default(8).describe("Palette width"),
       height: coerceInt(1).default(8).describe("Palette height"),
       is_global: coerceBool().default(true).describe("If true, saves globally. If false, saves to project."),
-      colors: z.array(z.string()).optional().describe("Optional array of hex color strings to populate immediately in batch (e.g. ['#1a1a2e', '#16213e', '#0f3460', '#e94560'])"),
+      colors: safeJsonArray(z.string()).optional().describe("Optional array of hex color strings to populate immediately in batch (e.g. ['#1a1a2e', '#16213e', '#0f3460', '#e94560'])"),
     },
     async ({ name, width, height, is_global, colors }) => {
       const result = await sendCommand("create_palette", { name, width, height, is_global, colors });
@@ -196,7 +216,7 @@ export function registerColorTools(server: McpServer): void {
     "Add one or multiple colors to the currently active palette in batch.",
     {
       color: z.string().optional().describe("Single color hex string to add (e.g. '#ff0000')"),
-      colors: z.array(z.string()).optional().describe("Optional array of hex color strings to add in bulk (e.g. ['#ff0000', '#00ff00', '#0000ff'])"),
+      colors: safeJsonArray(z.string()).optional().describe("Optional array of hex color strings to add in bulk (e.g. ['#ff0000', '#00ff00', '#0000ff'])"),
     },
     async ({ color, colors }) => {
       const result = await sendCommand("add_palette_color", { color, colors });
@@ -353,48 +373,128 @@ export function registerColorTools(server: McpServer): void {
 
   server.tool(
     "clean_isolated_pixels",
-    "Automatically scan the target cel and remove orphan 1px noise (isolated rogue pixels with 0 matching neighbors) for clean retro pixel art.",
+    "Safely clean isolated stray pixels and/or absorb noisy interior color orphans from an immutable snapshot (never punches holes into eyes/specular glints or cascades deletions). Supports multi-frame ranges, dithering preservation, color allowlists, and dry-run preview.",
     {
+      mode: z
+        .enum(["stray_only", "absorb_interior", "both"])
+        .default("stray_only")
+        .describe("'stray_only' (default): erase only floating isolated specks with 0 opaque neighbors; 'absorb_interior': absorb 1px interior color orphans into their majority 4-neighbor color (never punching holes); 'both': perform both."),
+      connectivity: coerceInt(4, 8)
+        .default(8)
+        .describe("Neighborhood connectivity for floating stray check: 8 (default, preserves diagonal strokes) or 4"),
+      preserve_colors: safeJsonArray(z.string())
+        .optional()
+        .describe("Optional list of hex colors to never touch (e.g. eye pupils or specular glints like ['#ffffff'])"),
+      preserve_dithering: coerceBool()
+        .default(true)
+        .describe("When true (default), preserves intentional 2x2 / checkerboard dither pixels during interior orphan absorption"),
+      dry_run: coerceBool()
+        .default(false)
+        .describe("If true, reports how many pixels would be cleaned without modifying the canvas"),
       layer: layerHandleSchema,
       frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ layer, frame }) => {
-      const params: Record<string, unknown> = {};
+    async ({
+      mode,
+      connectivity,
+      preserve_colors,
+      preserve_dithering,
+      dry_run,
+      layer,
+      frame,
+      frames,
+      from_frame,
+      to_frame,
+      tag,
+      all_frames,
+    }) => {
+      const params: Record<string, unknown> = { mode, connectivity, preserve_dithering, dry_run };
+      if (preserve_colors !== undefined) params.preserve_colors = preserve_colors;
       if (layer !== undefined) params.layer = layer;
       if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
       const result = await sendCommand("clean_isolated_pixels", params);
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: result.success
-              ? `✅ Cleaned ${result.data?.isolated_pixels_cleaned} isolated noise pixels on [frame:${result.data?.frame ?? 0}, layer:${result.data?.layer ?? 0}]`
-              : `❌ ${result.error}`,
-          },
-        ],
-      };
+      if (result.success && result.data) {
+        const d = result.data;
+        const prefix = d.dry_run ? "🔍 [Dry Run] Would clean" : "✅ Cleaned";
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `${prefix} ${d.isolated_pixels_cleaned} pixel(s) (${d.strays_removed ?? 0} floating strays erased, ${d.orphans_absorbed ?? 0} interior orphans absorbed) [mode: ${d.mode}, frames: ${d.frames_processed ?? 1}, layer: ${d.layer ?? 0}]`,
+            },
+          ],
+        };
+      }
+      return { content: [{ type: "text" as const, text: `❌ ${result.error}` }] };
     }
   );
 
   server.tool(
     "remap_to_palette",
-    "Quantize and snap all pixels on the target cel to the closest matching color in the specified palette array.",
+    "Perceptually quantize and snap all pixels on one or multiple animation frames to the closest color in a named Pixelorama palette (e.g. 'active') or explicit hex color array using OKLab perceptual distance. Supports optional Bayer 4x4 ordered dithering and binary alpha snapping.",
     {
-      palette_colors: z.array(z.string()).describe("Array of hex colors to quantize onto (e.g. ['#000000', '#ffffff', '#e74c3c'])"),
+      palette: z
+        .string()
+        .optional()
+        .describe("Named Pixelorama palette (or 'active' for the currently active palette)"),
+      palette_colors: safeJsonArray(z.string())
+        .optional()
+        .describe("Explicit array of hex colors to quantize onto (e.g. ['#1a1c2c', '#f4f4f4', '#b13e53'])"),
+      dither: coerceBool()
+        .default(false)
+        .describe("Apply subtle Bayer 4x4 ordered dithering during OKLab quantization"),
+      dither_strength: coerceFloat(0, 1)
+        .default(0.35)
+        .describe("Ordered dither strength (0.0..1.0, default: 0.35)"),
+      alpha_mode: z
+        .enum(["preserve", "snap_binary"])
+        .default("preserve")
+        .describe("'preserve' keeps source alpha; 'snap_binary' snaps semi-transparent pixels to 0% or 100% alpha"),
+      alpha_threshold: coerceFloat(0.01, 0.99)
+        .default(0.5)
+        .describe("Alpha cutoff threshold for alpha_mode='snap_binary' (default: 0.5)"),
       layer: layerHandleSchema,
       frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ palette_colors, layer, frame }) => {
-      const params: Record<string, unknown> = { palette_colors };
+    async ({
+      palette,
+      palette_colors,
+      dither,
+      dither_strength,
+      alpha_mode,
+      alpha_threshold,
+      layer,
+      frame,
+      frames,
+      from_frame,
+      to_frame,
+      tag,
+      all_frames,
+    }) => {
+      const params: Record<string, unknown> = { dither, dither_strength, alpha_mode, alpha_threshold };
+      if (palette !== undefined) params.palette = palette;
+      if (palette_colors !== undefined) params.palette_colors = palette_colors;
       if (layer !== undefined) params.layer = layer;
       if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
       const result = await sendCommand("remap_to_palette", params);
       return {
         content: [
           {
             type: "text" as const,
             text: result.success
-              ? `✅ Remapped ${result.data?.remapped_pixels} pixels to ${result.data?.palette_size}-color palette on [frame:${result.data?.frame ?? 0}, layer:${result.data?.layer ?? 0}]`
+              ? `✅ Remapped ${result.data?.remapped_pixels} pixels to ${result.data?.palette_size}-color palette "${result.data?.palette_name ?? "custom"}" (OKLab${dither ? " + Bayer dither" : ""}, alpha: ${alpha_mode}) across ${result.data?.frames_processed ?? 1} frame(s) on layer ${result.data?.layer ?? 0}`
               : `❌ ${result.error}`,
           },
         ],

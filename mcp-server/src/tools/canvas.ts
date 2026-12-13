@@ -313,6 +313,58 @@ export function registerCanvasTools(server: McpServer): void {
   );
 
   server.tool(
+    "resize_canvas",
+    "Expand or crop the canvas dimensions non-destructively (without scaling pixels) using Pixelorama's native undoable DrawingAlgos.resize_canvas. Supports 9-point anchor positioning or explicit pixel offsets.",
+    {
+      width: coerceInt(1, 4096).describe("New canvas width in pixels"),
+      height: coerceInt(1, 4096).describe("New canvas height in pixels"),
+      anchor: z
+        .enum([
+          "top_left",
+          "top_center",
+          "top_right",
+          "center_left",
+          "center",
+          "center_right",
+          "bottom_left",
+          "bottom_center",
+          "bottom_right",
+        ])
+        .default("top_left")
+        .describe("Anchor point for existing content when offset_x/offset_y are omitted (default: 'top_left')"),
+      offset_x: coerceInt(-4096, 4096)
+        .optional()
+        .describe("Explicit horizontal pixel offset for existing content (overrides anchor)"),
+      offset_y: coerceInt(-4096, 4096)
+        .optional()
+        .describe("Explicit vertical pixel offset for existing content (overrides anchor)"),
+    },
+    async ({ width, height, anchor, offset_x, offset_y }) => {
+      const params: Record<string, unknown> = { width, height };
+      if (offset_x !== undefined) params.offset_x = offset_x;
+      if (offset_y !== undefined) params.offset_y = offset_y;
+      if (offset_x === undefined && offset_y === undefined) {
+        params.anchor = anchor;
+      }
+      const result = await sendCommand("resize_canvas", params);
+      if (result.success && result.data) {
+        const orig = result.data.original_size as number[];
+        const nsize = result.data.new_size as number[];
+        const off = result.data.offset as number[];
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `✅ Canvas resized (non-scaling): ${orig[0]}×${orig[1]} → ${nsize[0]}×${nsize[1]} px (offset: [${off[0]}, ${off[1]}], anchor: ${result.data.anchor})`,
+            },
+          ],
+        };
+      }
+      return { content: [{ type: "text" as const, text: `❌ ${result.error}` }] };
+    }
+  );
+
+  server.tool(
     "scale_canvas",
     "Scale the canvas using pixel-perfect nearest-neighbor interpolation. Use integer factors (2, 3, 4) for crisp retro scaling.",
     {
@@ -404,15 +456,19 @@ export function registerCanvasTools(server: McpServer): void {
 
   server.tool(
     "set_symmetry_guide",
-    "Enable and position Pixelorama's native horizontal and vertical symmetry guide axes for mirrored drawing.",
+    "Enable and position Pixelorama's native horizontal, vertical, and (on Pixelorama 1.2.5+) diagonal symmetry guide axes for mirrored drawing.",
     {
-      horizontal: z.boolean().default(false).describe("Enable horizontal symmetry plane"),
-      vertical: z.boolean().default(false).describe("Enable vertical symmetry plane"),
+      horizontal: coerceBool().default(false).describe("Enable horizontal symmetry plane"),
+      vertical: coerceBool().default(false).describe("Enable vertical symmetry plane"),
+      xy: coerceBool().optional().describe("Enable diagonal X=Y symmetry plane (Pixelorama 1.2.5+)"),
+      x_minus_y: coerceBool().optional().describe("Enable diagonal X=-Y symmetry plane (Pixelorama 1.2.5+)"),
       x_pos: coerceInt(0).optional().describe("X coordinate for vertical symmetry line (defaults to center)"),
       y_pos: coerceInt(0).optional().describe("Y coordinate for horizontal symmetry line (defaults to center)"),
     },
-    async ({ horizontal, vertical, x_pos, y_pos }) => {
+    async ({ horizontal, vertical, xy, x_minus_y, x_pos, y_pos }) => {
       const params: Record<string, unknown> = { horizontal, vertical };
+      if (xy !== undefined) params.xy = xy;
+      if (x_minus_y !== undefined) params.x_minus_y = x_minus_y;
       if (x_pos !== undefined) params.x_pos = x_pos;
       if (y_pos !== undefined) params.y_pos = y_pos;
       const result = await sendCommand("set_symmetry_guide", params);
@@ -421,7 +477,7 @@ export function registerCanvasTools(server: McpServer): void {
           {
             type: "text" as const,
             text: result.success
-              ? `✅ Symmetry Guides updated: Horizontal=${horizontal}, Vertical=${vertical} (Center: x=${result.data?.x_symmetry}, y=${result.data?.y_symmetry})`
+              ? `✅ Symmetry Guides updated: Horizontal=${horizontal}, Vertical=${vertical}${result.data?.diagonal_supported ? `, XY=${result.data?.xy}, X-Y=${result.data?.x_minus_y}` : ""} (Center: x=${result.data?.x_symmetry}, y=${result.data?.y_symmetry})`
               : `❌ ${result.error}`,
           },
         ],
@@ -433,10 +489,10 @@ export function registerCanvasTools(server: McpServer): void {
     "set_onion_skinning",
     "Configure animation onion skinning in the live editor to display ghosted past/future animation frames.",
     {
-      enabled: z.boolean().default(true).describe("Toggle onion skinning overlay"),
+      enabled: coerceBool().default(true).describe("Toggle onion skinning overlay"),
       past_frames: coerceInt(1, 10).default(1).describe("Number of past frames to show in ghost overlay"),
       future_frames: coerceInt(0, 10).default(1).describe("Number of future frames to show in ghost overlay"),
-      blue_red_tint: z.boolean().default(true).describe("Use classic Blue (past) and Red (future) color tinting"),
+      blue_red_tint: coerceBool().default(true).describe("Use classic Blue (past) and Red (future) color tinting"),
     },
     async ({ enabled, past_frames, future_frames, blue_red_tint }) => {
       const result = await sendCommand("set_onion_skinning", {

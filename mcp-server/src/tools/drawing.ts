@@ -8,7 +8,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { sendCommand } from "../bridge/pixelorama_client.js";
-import { coerceInt, coerceFloat, coerceBool, safeJsonArray, safePointsArray, layerHandleSchema, fastFlatArraySchema, frameRangeFields } from "../utils/schema_helpers.js";
+import { coerceInt, coerceFloat, coerceBool, safeJsonArray, safePointsArray, layerHandleSchema, fastFlatArraySchema, frameRangeFields, MAX_FLAT_PIXEL_ELEMENTS } from "../utils/schema_helpers.js";
 
 export function registerDrawingTools(server: McpServer): void {
   // ── undo ────────────────────────────────────────────────────────────
@@ -225,23 +225,96 @@ export function registerDrawingTools(server: McpServer): void {
     }
   );
 
+  // ── align_cel ───────────────────────────────────────────────────────
+  server.tool(
+    "align_cel",
+    "Align opaque sprite content on one or multiple animation frames to horizontal/vertical anchors or an exact foot/ground baseline_y coordinate. Eliminates animation foot jitter in a single call.",
+    {
+      horizontal: z
+        .enum(["none", "left", "center", "right"])
+        .default("none")
+        .describe("Horizontal alignment within canvas: 'none', 'left', 'center', or 'right'"),
+      vertical: z
+        .enum(["none", "top", "center", "bottom"])
+        .default("none")
+        .describe("Vertical alignment within canvas: 'none', 'top', 'center', or 'bottom' (ignored if baseline_y is set)"),
+      margin_x: coerceInt(-512, 512)
+        .default(0)
+        .describe("Horizontal pixel margin/offset from alignment anchor (default: 0)"),
+      margin_y: coerceInt(-512, 512)
+        .default(0)
+        .describe("Vertical pixel margin/offset from alignment anchor (default: 0)"),
+      baseline_y: coerceInt(1, 4096)
+        .optional()
+        .describe("Exact bottom Y pixel coordinate (exclusive bottom edge) to lock the sprite's feet/ground plane across frames"),
+      layer: layerHandleSchema,
+      frame: coerceInt(0).optional().describe("Optional single target frame index (defaults to active frame when no batch selector is given)"),
+      ...frameRangeFields,
+    },
+    async ({ horizontal, vertical, margin_x, margin_y, baseline_y, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
+      const params: Record<string, unknown> = { horizontal, vertical, margin_x, margin_y };
+      if (baseline_y !== undefined) params.baseline_y = baseline_y;
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
+      const result = await sendCommand("align_cel", params);
+      if (result.success && result.data) {
+        const d = result.data;
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `📐 Aligned ${d.frames_processed} frame(s) [${(d.frames as number[]).join(",")}] on layer ${d.layer} (horizontal=${d.horizontal}, vertical=${d.vertical}${baseline_y !== undefined ? `, baseline_y=${baseline_y}` : ""})`,
+            },
+          ],
+        };
+      }
+      return { content: [{ type: "text" as const, text: `❌ ${result.error}` }] };
+    }
+  );
+
   // ── rotate_cel ──────────────────────────────────────────────────────
   server.tool(
     "rotate_cel",
-    "Rotate all pixels on a cel in 90-degree increments (90, 180, 270).",
+    "Rotate pixels on one or multiple animation frames by any arbitrary angle (-360..360°) using Pixelorama's native pixel-art rotation algorithms ('rotsprite', 'clean_edge', 'rotxel', 'nearest'), or lossless exact transpose for 90°/180°/270°.",
     {
-      angle: coerceInt().describe("Rotation angle in degrees (90, 180, or 270)"),
+      angle: coerceFloat(-360, 360).describe("Rotation angle in degrees clockwise (any float -360..360, e.g. 15, -22.5, 45, 90, 180, 270)"),
+      algorithm: z
+        .enum(["rotsprite", "clean_edge", "rotxel", "nearest"])
+        .default("rotsprite")
+        .describe("Pixel-art rotation algorithm for non-90° angles: 'rotsprite' (Scale3x + NN, default), 'clean_edge' (GPU cleanEdge shader), 'rotxel' (pixel-aware rotxel), or 'nearest'"),
+      pivot_x: coerceFloat()
+        .optional()
+        .describe("Optional X pivot coordinate in canvas pixels (defaults to content bounding-box center)"),
+      pivot_y: coerceFloat()
+        .optional()
+        .describe("Optional Y pivot coordinate in canvas pixels (defaults to content bounding-box center)"),
       layer: layerHandleSchema,
-      frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
+      frame: coerceInt(0).optional().describe("Optional single target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ angle, layer, frame }) => {
-      const result = await sendCommand("rotate_cel", { angle, layer, frame });
+    async ({ angle, algorithm, pivot_x, pivot_y, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
+      const params: Record<string, unknown> = { angle, algorithm };
+      if (pivot_x !== undefined) params.pivot_x = pivot_x;
+      if (pivot_y !== undefined) params.pivot_y = pivot_y;
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
+      const result = await sendCommand("rotate_cel", params);
       return {
         content: [
           {
             type: "text" as const,
             text: result.success
-              ? `🔄 Cel rotated ${angle}° [frame:${result.data?.frame}, layer:${result.data?.layer}]`
+              ? `🔄 Rotated ${result.data?.frames_processed ?? 1} frame(s) by ${angle}° (algorithm: ${algorithm}) on [frame:${result.data?.frame}, layer:${result.data?.layer}]`
               : `❌ ${result.error}`,
           },
         ],
@@ -305,10 +378,13 @@ export function registerDrawingTools(server: McpServer): void {
       blend: coerceBool()
         .default(false)
         .describe("If true, alpha-blends with existing pixels instead of overwriting"),
+      pixel_perfect: coerceBool()
+        .default(false)
+        .describe("If true, removes 2x2 L-corner double pixels for clean 1px pixel-art linework"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
     },
-    async ({ x1, y1, x2, y2, color, alpha, blend, layer, frame }) => {
+    async ({ x1, y1, x2, y2, color, alpha, blend, pixel_perfect, layer, frame }) => {
       const result = await sendCommand("draw_line", {
         x1,
         y1,
@@ -317,6 +393,7 @@ export function registerDrawingTools(server: McpServer): void {
         color,
         alpha,
         blend,
+        pixel_perfect,
         layer,
         frame,
       });
@@ -584,6 +661,16 @@ export function registerDrawingTools(server: McpServer): void {
       if (!flat || flat.length === 0) {
         return { content: [{ type: "text" as const, text: "❌ Missing flat pixel array in 'data' (or 'flat_pixels')." }] };
       }
+      if (flat.length > MAX_FLAT_PIXEL_ELEMENTS) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `❌ Flat pixel array length (${flat.length}) exceeds maximum safe batch limit (${MAX_FLAT_PIXEL_ELEMENTS} elements).`,
+            },
+          ],
+        };
+      }
       const result = await sendCommand("draw_pixels_fast", { data: flat, blend, layer, frame });
       if (result.success && result.data) {
         const clippedInfo = Number(result.data.skipped ?? result.data.pixels_clipped) > 0 ? ` (${result.data.skipped ?? result.data.pixels_clipped} skipped/clipped)` : "";
@@ -619,14 +706,14 @@ export function registerDrawingTools(server: McpServer): void {
       height: coerceInt(1, 128)
         .default(32)
         .describe("Height of the snapshot region (max 128)"),
+      layer: layerHandleSchema.describe("Optional target layer index, ID, or name (defaults to active layer)"),
+      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
     },
-    async ({ x, y, width, height }) => {
-      const result = await sendCommand("get_canvas_snapshot", {
-        x,
-        y,
-        width,
-        height,
-      });
+    async ({ x, y, width, height, layer, frame }) => {
+      const params: Record<string, unknown> = { x, y, width, height };
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      const result = await sendCommand("get_canvas_snapshot", params);
       if (result.success && result.data) {
         const d = result.data;
         const colors = d.colors as string[];
@@ -665,11 +752,14 @@ export function registerDrawingTools(server: McpServer): void {
       blend: coerceBool()
         .default(false)
         .describe("If true, alpha-blends with existing pixels instead of overwriting"),
+      pixel_perfect: coerceBool()
+        .default(false)
+        .describe("If true, removes 2x2 L-corner double pixels along the path"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
     },
-    async ({ points, color, alpha, closed, blend, layer, frame }) => {
-      const result = await sendCommand("draw_path", { points, color, alpha, closed, blend, layer, frame });
+    async ({ points, color, alpha, closed, blend, pixel_perfect, layer, frame }) => {
+      const result = await sendCommand("draw_path", { points, color, alpha, closed, blend, pixel_perfect, layer, frame });
       if (result.success && result.data) {
         const clippedInfo = Number(result.data.pixels_clipped) > 0 ? ` (${result.data.pixels_clipped} px clipped)` : "";
         return {
@@ -724,6 +814,121 @@ export function registerDrawingTools(server: McpServer): void {
       return {
         content: [{ type: "text" as const, text: `❌ ${result.error}` }],
       };
+    }
+  );
+
+  // ── draw_curve ──────────────────────────────────────────────────────
+  server.tool(
+    "draw_curve",
+    "Draw a smooth pixel-art quadratic or cubic Bezier curve with pixel-perfect 1px L-corner cleanup enabled by default. Essential for capes, sword slash arcs, tails, banners, and organic contours.",
+    {
+      x0: coerceFloat().describe("Start point X"),
+      y0: coerceFloat().describe("Start point Y"),
+      cx1: coerceFloat().describe("First control point X"),
+      cy1: coerceFloat().describe("First control point Y"),
+      cx2: coerceFloat().optional().describe("Optional second control point X (provide both cx2 & cy2 for a cubic Bezier curve)"),
+      cy2: coerceFloat().optional().describe("Optional second control point Y (provide both cx2 & cy2 for a cubic Bezier curve)"),
+      x1: coerceFloat().describe("End point X"),
+      y1: coerceFloat().describe("End point Y"),
+      color: z.string().describe("Curve color as hex string"),
+      alpha: coerceFloat().optional().describe("Optional alpha opacity (0.0..1.0 or 0..255)"),
+      blend: coerceBool().default(false).describe("If true, alpha-blends over existing pixels"),
+      pixel_perfect: coerceBool().default(true).describe("If true (default), removes 2x2 L-corner double pixels for crisp 1px pixel-art curves"),
+      layer: layerHandleSchema,
+      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+    },
+    async ({ x0, y0, cx1, cy1, cx2, cy2, x1, y1, color, alpha, blend, pixel_perfect, layer, frame }) => {
+      const params: Record<string, unknown> = { x0, y0, cx1, cy1, x1, y1, color, blend, pixel_perfect };
+      if (cx2 !== undefined) params.cx2 = cx2;
+      if (cy2 !== undefined) params.cy2 = cy2;
+      if (alpha !== undefined) params.alpha = alpha;
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      const result = await sendCommand("draw_curve", params);
+      if (result.success && result.data) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `✅ ${result.data.cubic ? "Cubic" : "Quadratic"} Bezier curve drawn [${result.data.pixels_drawn} px, pixel_perfect=${result.data.pixel_perfect}] on [frame:${result.data.frame}, layer:${result.data.layer}]`,
+            },
+          ],
+        };
+      }
+      return { content: [{ type: "text" as const, text: `❌ ${result.error}` }] };
+    }
+  );
+
+  // ── draw_9slice ─────────────────────────────────────────────────────
+  server.tool(
+    "draw_9slice",
+    "Draw a crisp pixel-art beveled 9-slice UI panel, dialogue box, inventory slot, or button natively inside Pixelorama (outer border, top-left highlight bevel, bottom-right shadow bevel, optional inner border, recessed mode, square/chamfer/round corners).",
+    {
+      x: coerceInt().describe("Top-left X coordinate"),
+      y: coerceInt().describe("Top-left Y coordinate"),
+      width: coerceInt(3).describe("Panel width in pixels (minimum 3)"),
+      height: coerceInt(3).describe("Panel height in pixels (minimum 3)"),
+      border_color: z.string().default("#1a1c2c").describe("Outer 1px border hex color"),
+      fill_color: z.string().default("#3b445e").describe("Interior fill hex color"),
+      highlight_color: z.string().optional().describe("Top-left bevel highlight hex color (auto-lightened from fill_color if omitted)"),
+      shadow_color: z.string().optional().describe("Bottom-right bevel shadow hex color (auto-darkened from fill_color if omitted)"),
+      inner_border_color: z.string().optional().describe("Optional inner accent border hex color"),
+      corner_style: z.enum(["square", "chamfer", "round"]).default("chamfer").describe("Corner geometry: 'square', 'chamfer' (default), or 'round'"),
+      corner_radius: coerceInt(0, 16).optional().describe("Corner cut/radius in pixels (default: 1 for chamfer/round, 0 for square)"),
+      bevel_width: coerceInt(0, 4).default(1).describe("Inner bevel thickness in pixels (0..4, default: 1)"),
+      recessed: coerceBool().default(false).describe("If true, swaps highlight/shadow bevels for an inset/pressed slot or button look"),
+      blend: coerceBool().default(false).describe("If true, alpha-blends over existing pixels"),
+      layer: layerHandleSchema,
+      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+    },
+    async ({
+      x,
+      y,
+      width,
+      height,
+      border_color,
+      fill_color,
+      highlight_color,
+      shadow_color,
+      inner_border_color,
+      corner_style,
+      corner_radius,
+      bevel_width,
+      recessed,
+      blend,
+      layer,
+      frame,
+    }) => {
+      const params: Record<string, unknown> = {
+        x,
+        y,
+        width,
+        height,
+        border_color,
+        fill_color,
+        corner_style,
+        bevel_width,
+        recessed,
+        blend,
+      };
+      if (highlight_color !== undefined) params.highlight_color = highlight_color;
+      if (shadow_color !== undefined) params.shadow_color = shadow_color;
+      if (inner_border_color !== undefined) params.inner_border_color = inner_border_color;
+      if (corner_radius !== undefined) params.corner_radius = corner_radius;
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      const result = await sendCommand("draw_9slice", params);
+      if (result.success && result.data) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `✅ 9-Slice UI frame drawn at (${x},${y}) ${width}×${height} (${corner_style}, bevel=${bevel_width}px${recessed ? ", recessed" : ""}, ${result.data.pixels_drawn} px) on [frame:${result.data.frame}, layer:${result.data.layer}]`,
+            },
+          ],
+        };
+      }
+      return { content: [{ type: "text" as const, text: `❌ ${result.error}` }] };
     }
   );
 }

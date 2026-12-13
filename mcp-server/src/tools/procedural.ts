@@ -8,74 +8,186 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { sendCommand } from "../bridge/pixelorama_client.js";
-import { coerceInt, coerceFloat, coerceBool, layerHandleSchema, frameRangeFields } from "../utils/schema_helpers.js";
+import { coerceInt, coerceFloat, coerceBool, safeJsonArray, layerHandleSchema, frameRangeFields } from "../utils/schema_helpers.js";
 
-// Helper: Convert Hex to RGB
-function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace("#", "");
-  const num = parseInt(clean, 16);
-  return {
-    r: (num >> 16) & 255,
-    g: (num >> 8) & 255,
-    b: num & 255,
-  };
+// OKLab / OKLCH helpers for perceptually uniform hue-shifted pixel-art ramps
+function srgbToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
-
-// Helper: Convert RGB to Hex
+function linearToSrgb(c: number): number {
+  const cl = Math.max(0, Math.min(1, c));
+  return cl <= 0.0031308 ? 12.92 * cl : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+}
+function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
+  const clean = hex.replace("#", "").trim();
+  if (!/^[0-9a-fA-F]{3}$|^[0-9a-fA-F]{6}$|^[0-9a-fA-F]{8}$/.test(clean)) {
+    return null;
+  }
+  const full = clean.length === 3 ? clean.split("").map((ch) => ch + ch).join("") : clean.slice(0, 6);
+  const num = parseInt(full, 16);
+  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+}
 function rgbToHex(r: number, g: number, b: number): string {
   const clR = Math.max(0, Math.min(255, Math.round(r)));
   const clG = Math.max(0, Math.min(255, Math.round(g)));
   const clB = Math.max(0, Math.min(255, Math.round(b)));
   return "#" + ((1 << 24) | (clR << 16) | (clG << 8) | clB).toString(16).slice(1);
 }
+function rgbToOklab(r8: number, g8: number, b8: number): [number, number, number] {
+  const r = srgbToLinear(r8 / 255);
+  const g = srgbToLinear(g8 / 255);
+  const b = srgbToLinear(b8 / 255);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+}
+function oklabToHex(L: number, a: number, b: number): string {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.291485548 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  const r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+  return rgbToHex(linearToSrgb(r) * 255, linearToSrgb(g) * 255, linearToSrgb(bl) * 255);
+}
 
-// Calculate color ramps (highlight, base, shadow, dark_shadow) with hue-shifting
-function generateRamp(baseHex: string): {
-  highlight: string;
-  light: string;
-  base: string;
-  shadow: string;
-  deepShadow: string;
-} {
-  const { r, g, b } = hexToRgb(baseHex);
+function generateOklchRamp(
+  baseHex: string,
+  steps = 5,
+  lightMode: "warm_light_cool_shadow" | "cool_light_warm_shadow" | "neutral" = "warm_light_cool_shadow",
+  hueShiftStrength = 0.35,
+  minLuminanceStep = 0.08
+): Array<{ role: string; hex: string; L: number }> {
+  const clampedSteps = Math.max(3, Math.min(9, Math.round(steps)));
+  const parsedRgb = hexToRgb(baseHex);
+  if (!parsedRgb) {
+    throw new Error(`Invalid base_color "${baseHex}". Expected hex like '#e74c3c' or '#f00'.`);
+  }
+  const { r, g, b } = parsedRgb;
+  const [rawL, a, ob] = rgbToOklab(r, g, b);
+  const baseL = Math.max(0.2, Math.min(0.85, rawL));
+  const baseC = Math.hypot(a, ob);
+  const baseH = Math.atan2(ob, a);
 
-  // Perceptual brightness adjustment with subtle warm highlight / cool shadow hue shifting
-  const highlight = rgbToHex(r * 1.35 + 30, g * 1.35 + 25, b * 1.25 + 10);
-  const light = rgbToHex(r * 1.15 + 15, g * 1.15 + 12, b * 1.10 + 5);
-  const base = rgbToHex(r, g, b);
-  const shadow = rgbToHex(r * 0.70 - 10, g * 0.65 - 10, b * 0.75 + 5);
-  const deepShadow = rgbToHex(r * 0.40 - 20, g * 0.35 - 20, b * 0.45);
+  const deg = (d: number) => (d * Math.PI) / 180;
+  const hiPole = lightMode === "cool_light_warm_shadow" ? deg(215) : lightMode === "neutral" ? baseH : deg(85);
+  const loPole = lightMode === "cool_light_warm_shadow" ? deg(25) : lightMode === "neutral" ? baseH : deg(275);
+  const midIdx = Math.floor(clampedSteps / 2);
 
-  return {
-    highlight,
-    light,
-    base,
-    shadow,
-    deepShadow,
+  const wrapPi = (x: number) => {
+    const v = ((x + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+    return v;
   };
+
+  const results: Array<{ role: string; hex: string; L: number }> = [];
+  for (let i = 0; i < clampedSteps; i++) {
+    const delta = i - midIdx;
+    const norm = delta / Math.max(1, (clampedSteps - 1) * 0.5);
+    let targetL = baseL;
+    if (delta < 0) {
+      const spanLo = Math.max(minLuminanceStep * midIdx, baseL - 0.14);
+      targetL = baseL + (delta / midIdx) * spanLo;
+    } else if (delta > 0) {
+      const hiSteps = Math.max(1, clampedSteps - 1 - midIdx);
+      const spanHi = Math.max(minLuminanceStep * hiSteps, 0.94 - baseL);
+      targetL = baseL + (delta / hiSteps) * spanHi;
+    }
+    targetL = Math.max(0.12, Math.min(0.96, targetL));
+
+    let targetH = baseH;
+    if (lightMode !== "neutral" && delta !== 0) {
+      const pole = delta > 0 ? hiPole : loPole;
+      const diff = wrapPi(pole - baseH);
+      const maxShift = deg(42) * hueShiftStrength * Math.abs(norm);
+      targetH = baseH + Math.max(-maxShift, Math.min(maxShift, diff * 0.45 * hueShiftStrength * Math.abs(norm)));
+    }
+
+    const chromaMul = delta > 0 ? 1 - 0.42 * Math.abs(norm) : delta < 0 ? 1 - 0.15 * Math.abs(norm) : 1;
+    const targetC = Math.max(0, Math.min(0.32, baseC * chromaMul));
+    const hex = i === midIdx ? rgbToHex(r, g, b) : oklabToHex(targetL, targetC * Math.cos(targetH), targetC * Math.sin(targetH));
+
+    let role = `Tone ${i + 1}`;
+    if (i === 0) role = "Deep Shadow";
+    else if (i === clampedSteps - 1) role = "Highlight";
+    else if (i === midIdx) role = "Base";
+    else if (delta < 0) role = i === midIdx - 1 ? "Shadow" : `Dark Shadow ${i}`;
+    else role = i === midIdx + 1 ? "Light" : `Bright Light ${i - midIdx}`;
+
+    results.push({ role, hex, L: Math.round(targetL * 100) / 100 });
+  }
+  // Return highlight-first (brightest to darkest) to match pixel-art ramp convention
+  return results.reverse();
 }
 
 export function registerProceduralTools(server: McpServer): void {
   server.tool(
     "apply_outline",
-    "Automatically generate an outline around all non-transparent pixels on the target layer across one or multiple frames. Accepts layer index, stable ID, or layer name, plus multi-frame targeting ('frames', 'from_frame'/'to_frame', 'tag', 'all_frames').",
+    "Generate a crisp pixel-art outline around non-transparent pixels on one or multiple frames. Supports 8-way ('full', default) or clean 4-way ('cardinal', avoids bulbous diagonal corners), solid or light-tinted selective outlining ('sel_out' with optional OKLab palette snapping), and non-destructive 'as_new_layer' output.",
     {
       color: z
         .string()
         .default("#000000")
-        .describe("Outline hex color (e.g. '#000000' or '#1a1020')"),
+        .describe("Outline hex color for style='solid' (e.g. '#000000' or '#1a1020')"),
       thickness: coerceInt(1, 4)
         .default(1)
         .describe("Outline thickness in pixels (1-4, default: 1)"),
       inside: coerceBool()
         .default(false)
         .describe("If true, replaces outer pixels of the sprite; if false, expands into transparent pixels around the sprite"),
+      connectivity: z
+        .enum(["full", "cardinal"])
+        .default("full")
+        .describe("Neighbor connectivity: 'full' (8-way including diagonal corners, default) or 'cardinal' (4-way N/S/E/W for cleaner pixel-art corners)"),
+      style: z
+        .enum(["solid", "sel_out"])
+        .default("solid")
+        .describe("'solid' (single outline color) or 'sel_out' (selective outline tinted from neighboring sprite pixels & light_dir in OKLab)"),
+      light_dir: safeJsonArray(coerceFloat(-10, 10), 2)
+        .optional()
+        .describe("2D light direction vector [dx, dy] for style='sel_out' (default: [-0.7, -0.7] top-left)"),
+      sel_out_darken: coerceFloat(0.1, 0.95)
+        .default(0.55)
+        .describe("Base darkening factor for style='sel_out' (0.1..0.95, default: 0.55)"),
+      palette: z
+        .string()
+        .optional()
+        .describe("Optional Pixelorama palette name (or 'active') to snap sel_out colors to"),
+      as_new_layer: coerceBool()
+        .default(false)
+        .describe("If true, writes the outline onto a dedicated new layer above the target layer"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional single target frame index (defaults to active frame when no batch selector is given)"),
       ...frameRangeFields,
     },
-    async ({ color, thickness, inside, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
-      const params: Record<string, unknown> = { color, thickness, inside };
+    async ({
+      color,
+      thickness,
+      inside,
+      connectivity,
+      style,
+      light_dir,
+      sel_out_darken,
+      palette,
+      as_new_layer,
+      layer,
+      frame,
+      frames,
+      from_frame,
+      to_frame,
+      tag,
+      all_frames,
+    }) => {
+      const params: Record<string, unknown> = { color, thickness, inside, connectivity, style, sel_out_darken, as_new_layer };
+      if (light_dir !== undefined) params.light_dir = light_dir;
+      if (palette !== undefined) params.palette = palette;
       if (layer !== undefined) params.layer = layer;
       if (frame !== undefined) params.frame = frame;
       if (frames !== undefined) params.frames = frames;
@@ -94,7 +206,7 @@ export function registerProceduralTools(server: McpServer): void {
           content: [
             {
               type: "text" as const,
-              text: `✅ Outline applied: ${result.data.outline_pixels} pixels with color ${color} (thickness: ${thickness}px, ${inside ? "inner" : "outer"}) on [${frameLabel}, layer:${result.data.layer}]`,
+              text: `✅ Outline applied (${style}, ${connectivity}): ${result.data.outline_pixels} pixels (thickness: ${thickness}px, ${inside ? "inner" : "outer"}${as_new_layer ? `, new layer: ${result.data.outline_layer}` : ""}) on [${frameLabel}, layer:${result.data.layer}]`,
             },
           ],
         };
@@ -105,26 +217,37 @@ export function registerProceduralTools(server: McpServer): void {
 
   server.tool(
     "mirror_layer",
-    "Mirror or flip the target cel image. Essential for creating symmetrical characters, monsters, weapons, chests, and vehicles.",
+    "Mirror or flip one or multiple animation frames (supports frames, from_frame/to_frame, tag, all_frames).",
     {
       axis: z
         .enum(["horizontal", "vertical"])
         .default("horizontal")
-        .describe("Axis used when mode is 'flip': 'horizontal' flips horizontally (left-to-right reflection), 'vertical' flips vertically (top-to-bottom reflection)"),
+        .describe("Axis used when mode is 'flip': 'horizontal' or 'vertical'"),
       mode: z
         .enum(["flip", "mirror_left_to_right", "mirror_right_to_left", "mirror_top_to_bottom", "mirror_bottom_to_top"])
         .default("mirror_left_to_right")
-        .describe("Operation mode: 'flip' (flips entire layer along axis), 'mirror_left_to_right' (copies left half onto right half for symmetrical sprites), 'mirror_right_to_left', 'mirror_top_to_bottom', or 'mirror_bottom_to_top'"),
+        .describe("Operation mode: 'flip', 'mirror_left_to_right', 'mirror_right_to_left', 'mirror_top_to_bottom', or 'mirror_bottom_to_top'"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ axis, mode, layer, frame }) => {
-      const result = await sendCommand("mirror_layer", { axis, mode, layer, frame });
+    async ({ axis, mode, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
+      const params: Record<string, unknown> = { axis, mode };
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
+      const result = await sendCommand("mirror_layer", params);
       return {
         content: [
           {
             type: "text" as const,
-            text: result.success ? `✅ Cel mirrored (${mode}) on [frame:${result.data?.frame}, layer:${result.data?.layer}]` : `❌ ${result.error}`,
+            text: result.success
+              ? `✅ Mirrored (${mode}) across ${result.data?.frames_processed ?? 1} frame(s) on [frame:${result.data?.frame}, layer:${result.data?.layer}]`
+              : `❌ ${result.error}`,
           },
         ],
       };
@@ -133,20 +256,40 @@ export function registerProceduralTools(server: McpServer): void {
 
   server.tool(
     "generate_color_ramp",
-    "Calculate a professional 5-step shading color ramp from a single base color using perceptual lighting and hue-shifting math (highlight, light, base, shadow, deep shadow).",
+    "Generate a perceptually uniform OKLCH hue-shifted pixel-art color ramp (3 to 9 steps) from a base color. Shifts highlights toward warm light and shadows toward cool violet/indigo (or inverse), guarantees readable luminance contrast steps, and can optionally append the generated swatches straight into the active Pixelorama palette.",
     {
       base_color: z.string().describe("Base hex color (e.g. '#e74c3c' for red armor, '#3498db' for blue tunic)"),
+      steps: coerceInt(3, 9).default(5).describe("Number of ramp tones (3..9, default: 5)"),
+      light_mode: z
+        .enum(["warm_light_cool_shadow", "cool_light_warm_shadow", "neutral"])
+        .default("warm_light_cool_shadow")
+        .describe("Hue-shift direction: 'warm_light_cool_shadow' (default outdoor/classic), 'cool_light_warm_shadow' (moonlit/sci-fi), or 'neutral'"),
+      hue_shift_strength: coerceFloat(0, 1)
+        .default(0.35)
+        .describe("Hue-shift intensity (0.0 = none, 0.35 = balanced, 1.0 = stylized strong shift)"),
+      min_luminance_step: coerceFloat(0.02, 0.25)
+        .default(0.08)
+        .describe("Minimum OKLab luminance separation between adjacent ramp tones (default: 0.08)"),
+      add_to_palette: coerceBool()
+        .default(false)
+        .describe("If true, appends all generated ramp colors to the active Pixelorama palette immediately"),
     },
-    async ({ base_color }) => {
-      const ramp = generateRamp(base_color);
-      const text = `# Color Ramp for ${base_color}\n` +
-        `- **Highlight**: \`${ramp.highlight}\` (specular reflections, top edges)\n` +
-        `- **Light**: \`${ramp.light}\` (direct light)\n` +
-        `- **Base**: \`${ramp.base}\` (primary color)\n` +
-        `- **Shadow**: \`${ramp.shadow}\` (ambient / core shadow)\n` +
-        `- **Deep Shadow**: \`${ramp.deepShadow}\` (occlusion crevices / bottom)\n\n` +
-        `Use these hex values when drawing with \`draw_pixels\` or adding to palette with \`add_palette_color\`.`;
-
+    async ({ base_color, steps, light_mode, hue_shift_strength, min_luminance_step, add_to_palette }) => {
+      let ramp: Array<{ role: string; hex: string; L: number }>;
+      try {
+        ramp = generateOklchRamp(base_color, steps, light_mode, hue_shift_strength, min_luminance_step);
+      } catch (err) {
+        return { content: [{ type: "text" as const, text: `❌ ${err instanceof Error ? err.message : String(err)}` }] };
+      }
+      let palNote = "";
+      if (add_to_palette) {
+        const res = await sendCommand("add_palette_color", { colors: ramp.map((r) => r.hex) });
+        palNote = res.success
+          ? `\n\n✅ Added ${res.data?.colors_added ?? ramp.length} swatch(es) to active palette "${res.data?.palette_name ?? ""}".`
+          : `\n\n⚠️ Could not add to palette: ${res.error}`;
+      }
+      const rows = ramp.map((r) => `- **${r.role}**: \`${r.hex}\` (OKLab L=${r.L})`).join("\n");
+      const text = `# OKLCH Hue-Shifted Color Ramp for ${base_color} (${steps} steps, ${light_mode})\n${rows}\n\nHex list: \`[${ramp.map((r) => `'${r.hex}'`).join(", ")}]\`${palNote}`;
       return { content: [{ type: "text" as const, text }] };
     }
   );
@@ -271,23 +414,24 @@ export function registerProceduralTools(server: McpServer): void {
       as_new_layer: coerceBool().default(false).describe("If true, generates the shadow onto a dedicated layer beneath the sprite"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ offset_x, offset_y, color, opacity, as_new_layer, layer, frame }) => {
-      const result = await sendCommand("apply_drop_shadow", {
-        offset_x,
-        offset_y,
-        color,
-        opacity,
-        as_new_layer,
-        layer,
-        frame,
-      });
+    async ({ offset_x, offset_y, color, opacity, as_new_layer, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
+      const params: Record<string, unknown> = { offset_x, offset_y, color, opacity, as_new_layer };
+      if (layer !== undefined) params.layer = layer;
+      if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
+      const result = await sendCommand("apply_drop_shadow", params);
       return {
         content: [
           {
             type: "text" as const,
             text: result.success
-              ? `✅ Drop Shadow applied: ${result.data?.shadow_pixels} pixels (offset: [${offset_x}, ${offset_y}], opacity: ${opacity}, new layer: ${as_new_layer}) on [frame:${result.data?.frame}, layer:${result.data?.layer}]`
+              ? `✅ Drop Shadow applied: ${result.data?.shadow_pixels} pixels across ${result.data?.frames_processed ?? 1} frame(s) (offset: [${offset_x}, ${offset_y}], opacity: ${opacity}, new layer: ${as_new_layer}) on layer ${result.data?.layer}`
               : `❌ ${result.error}`,
           },
         ],
@@ -316,9 +460,8 @@ export function registerProceduralTools(server: McpServer): void {
         .enum(["smooth", "linear", "dither"])
         .default("smooth")
         .describe("Falloff curve: 'smooth' (quadratic falloff preventing solid blocky halos), 'linear', or 'dither' (Bayer matrix dithered pixel-art light)."),
-      rect: z
-        .array(coerceInt(0))
-        .length(4)
+      rect: safeJsonArray(coerceInt(0), 4)
+        .refine((arr) => arr.length === 4, { message: "rect must have exactly 4 integers: [x, y, width, height]" })
         .optional()
         .describe("Optional [x, y, width, height] bounding box to restrict glow emission to a specific rectangular region."),
       as_new_layer: coerceBool()
@@ -326,24 +469,31 @@ export function registerProceduralTools(server: McpServer): void {
         .describe("If true, places the glow on a dedicated layer inserted directly above the target layer with ADD blend mode"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
+      ...frameRangeFields,
     },
-    async ({ radius, color, intensity, source_color, tolerance, luminance_threshold, falloff, rect, as_new_layer, layer, frame }) => {
+    async ({ radius, color, intensity, source_color, tolerance, luminance_threshold, falloff, rect, as_new_layer, layer, frame, frames, from_frame, to_frame, tag, all_frames }) => {
       const params: Record<string, unknown> = { radius, color, intensity, tolerance, falloff, as_new_layer };
       if (source_color !== undefined) params.source_color = source_color;
       if (luminance_threshold !== undefined) params.luminance_threshold = luminance_threshold;
       if (rect !== undefined) params.rect = rect;
       if (layer !== undefined) params.layer = layer;
       if (frame !== undefined) params.frame = frame;
+      if (frames !== undefined) params.frames = frames;
+      if (from_frame !== undefined) params.from_frame = from_frame;
+      if (to_frame !== undefined) params.to_frame = to_frame;
+      if (tag !== undefined) params.tag = tag;
+      if (all_frames !== undefined) params.all_frames = all_frames;
 
       const result = await sendCommand("apply_glow", params);
       const emitters = result.data?.emitters_found !== undefined ? ` (${result.data.emitters_found} emitters found)` : "";
-      const glowPixels = result.data?.candidate_pixels !== undefined ? ` [${result.data.candidate_pixels} glow pixels]` : "";
+      const glowPxVal = result.data?.glow_pixels ?? result.data?.candidate_pixels;
+      const glowPixels = glowPxVal !== undefined ? ` [${glowPxVal} glow pixels]` : "";
       return {
         content: [
           {
             type: "text" as const,
             text: result.success
-              ? `✅ Glow effect applied with radius ${radius}px, color ${color}, intensity ${intensity}, falloff: ${falloff}${emitters}${glowPixels} (new layer: ${as_new_layer}) on [frame:${result.data?.frame}, layer:${result.data?.layer}]`
+              ? `✅ Glow effect applied across ${result.data?.frames_processed ?? 1} frame(s) with radius ${radius}px, color ${color}, intensity ${intensity}, falloff: ${falloff}${emitters}${glowPixels} (new layer: ${as_new_layer}) on [frame:${result.data?.frame}, layer:${result.data?.layer}]`
               : `❌ ${result.error}`,
           },
         ],
@@ -413,17 +563,27 @@ export function registerProceduralTools(server: McpServer): void {
 
   server.tool(
     "check_seamless_tile",
-    "Validate and optionally fix border seams on tiles so that top/bottom and left/right edges wrap seamlessly. Supports tile grid dimensions for multi-tile tileset canvases.",
+    "Validate and optionally fix seamless wrap continuity along X, Y, or both axes using OKLab perceptual wrap-discontinuity checking (without forcing ugly 2px double stripes). Palette-locked fix_seams never interpolates off-palette RGB colors.",
     {
       tile_width: coerceInt(1).optional().describe("Tile width in pixels for multi-tile tilesets (defaults to full canvas width)"),
       tile_height: coerceInt(1).optional().describe("Tile height in pixels for multi-tile tilesets (defaults to full canvas height)"),
-      fix_seams: coerceBool().default(false).describe("If true, automatically blends/fixes border seams to make tiles seamless"),
+      axis: z
+        .enum(["both", "x", "y"])
+        .default("both")
+        .describe("Wrapping axis to validate/fix: 'both' (default), 'x' (horizontal parallax/sidescroller), or 'y' (vertical)"),
+      strict_match: coerceBool()
+        .default(false)
+        .describe("If false (default), uses OKLab wrap-boundary continuity vs local interior gradient; if true, requires exact opposite-edge pixel equality"),
+      continuity_threshold: coerceFloat(0.01, 1.0)
+        .default(0.08)
+        .describe("Base OKLab ΔE threshold for wrap continuity when strict_match=false (default: 0.08)"),
+      fix_seams: coerceBool().default(false).describe("If true, repairs seam discontinuities using strictly existing edge palette colors (0 new RGB colors introduced)"),
       dry_run: coerceBool().default(false).describe("If true with fix_seams, simulates seam correction without modifying canvas pixels"),
       layer: layerHandleSchema,
       frame: coerceInt().optional().describe("Optional target frame index (defaults to active frame)"),
     },
-    async ({ tile_width, tile_height, fix_seams, dry_run, layer, frame }) => {
-      const params: Record<string, unknown> = { fix_seams, dry_run };
+    async ({ tile_width, tile_height, axis, strict_match, continuity_threshold, fix_seams, dry_run, layer, frame }) => {
+      const params: Record<string, unknown> = { axis, strict_match, continuity_threshold, fix_seams, dry_run };
       if (tile_width !== undefined) params.tile_width = tile_width;
       if (tile_height !== undefined) params.tile_height = tile_height;
       if (layer !== undefined) params.layer = layer;
@@ -432,23 +592,16 @@ export function registerProceduralTools(server: McpServer): void {
       if (result.success && result.data) {
         const d = result.data;
         let text = d.is_seamless
-          ? `✅ All ${d.tiles_checked ?? 1} tile(s) (${d.tile_width}×${d.tile_height}) are 100% SEAMLESS!`
-          : `⚠️ Seamless tile errors detected across ${d.tiles_checked ?? 1} tile(s): ${d.horizontal_seam_errors} horizontal mismatches, ${d.vertical_seam_errors} vertical mismatches.`;
+          ? `✅ All ${d.tiles_checked ?? 1} tile(s) (${d.tile_width}×${d.tile_height}, axis=${d.axis}) are 100% SEAMLESS! (mean wrap ΔE: x=${d.mean_x_seam_delta_e}, y=${d.mean_y_seam_delta_e})`
+          : `⚠️ Seamless tile discontinuities across ${d.tiles_checked ?? 1} tile(s) (axis=${d.axis}): ${d.horizontal_seam_errors} horizontal, ${d.vertical_seam_errors} vertical (mean wrap ΔE: x=${d.mean_x_seam_delta_e}, y=${d.mean_y_seam_delta_e}).`;
         if (d.seams_fixed) {
-          text += `\n🔧 Seams were automatically blended and fixed!`;
+          text += `\n🔧 Fixed ${d.fixed_pixels ?? 0} edge pixel(s) with 100% palette preservation (zero interpolated colors).`;
         } else if (fix_seams && dry_run) {
           text += `\n🔎 Dry-run mode: no pixels modified. Run with dry_run: false to commit fixes.`;
         } else if (!d.is_seamless) {
           text += `\n💡 Pass fix_seams: true to auto-correct.`;
         }
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text,
-            },
-          ],
-        };
+        return { content: [{ type: "text" as const, text }] };
       }
       return { content: [{ type: "text" as const, text: `❌ ${result.error}` }] };
     }
@@ -562,17 +715,38 @@ export function registerProceduralTools(server: McpServer): void {
         .string()
         .describe("GDScript code. Can define 'func run(api, image: Image, project, params: Dictionary):' (can return Image, PackedByteArray, or custom value) or provide bare script statements that mutate 'image'."),
       layer: layerHandleSchema,
-      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame)"),
+      frame: coerceInt(0).optional().describe("Optional target frame index (defaults to active frame when no multi-frame selector is given)"),
+      ...frameRangeFields,
       params: z
         .record(z.any())
         .optional()
-        .describe("Optional key-value parameters dictionary passed into script (e.g. { width: 320, height: 180 })"),
+        .describe("Optional key-value parameters dictionary passed into script (in multi-frame mode, 'frame_index', 'frame_t' [0..1], and 'frame_count' are automatically injected per frame)"),
       record_undo: coerceBool()
         .optional()
         .describe("If true (default), records this change in Pixelorama's Undo/Redo history. Set to false during heavy multi-layer bulk procedural generation passes to drastically conserve editor memory."),
     },
-    async ({ code, layer, frame, params, record_undo }) => {
-      const result = await sendCommand("eval_gdscript", { code, layer, frame, params: params ?? {}, record_undo: record_undo ?? true }, 120_000);
+    async ({ code, layer, frame, frames, from_frame, to_frame, tag, all_frames, params, record_undo }) => {
+      const payload: Record<string, unknown> = { code, params: params ?? {}, record_undo: record_undo ?? true };
+      if (layer !== undefined) payload.layer = layer;
+      if (frame !== undefined) payload.frame = frame;
+      if (frames !== undefined) payload.frames = frames;
+      if (from_frame !== undefined) payload.from_frame = from_frame;
+      if (to_frame !== undefined) payload.to_frame = to_frame;
+      if (tag !== undefined) payload.tag = tag;
+      if (all_frames !== undefined) payload.all_frames = all_frames;
+      const result = await sendCommand("eval_gdscript", payload, 120_000);
+      if (result.success && result.data?.multi_frame) {
+        const d = result.data;
+        const clipNote = Number(d.clipped_pixels) > 0 ? ` (⚠️ ${d.clipped_pixels} clipped px)` : "";
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `⚡ GDScript compiled once & executed across ${d.frames_processed} frame(s) [${(d.frames as number[]).join(",")}] on layer ${d.layer}${clipNote}`,
+            },
+          ],
+        };
+      }
       const resVal = result.data?.result;
       const val = result.data?.value;
       const resStr = resVal !== undefined ? JSON.stringify(resVal) : "completed";

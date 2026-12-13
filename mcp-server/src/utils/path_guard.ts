@@ -68,8 +68,11 @@ function assertNoControlChars(value: string, fieldName: string): void {
   if (!value || !value.trim()) {
     throw new Error(`Invalid ${fieldName}: value must not be empty.`);
   }
-  if (/[\x00-\x1f\x7f]/.test(value)) {
-    throw new Error(`Invalid ${fieldName}: control characters are not allowed.`);
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new Error(`Invalid ${fieldName}: control characters are not allowed.`);
+    }
   }
 }
 
@@ -99,26 +102,45 @@ export function sanitizeAssetName(raw: string, fieldName: string): string {
 }
 
 /**
- * Resolves symlinks on the deepest existing ancestor of `targetPath` and appends any not-yet-created
- * child segments, preventing symlink escapes into restricted folders before directories/files exist.
+ * Resolves symlinks on the deepest existing ancestor (including dangling symlinks
+ * detected via lstatSync) and appends any not-yet-created child segments, preventing
+ * symlink escapes into restricted folders before directories/files exist.
  */
-function resolveRealCandidate(targetPath: string): string {
+function resolveRealCandidate(targetPath: string, depth = 0): string {
+  if (depth > 32) {
+    throw new Error(`Refusing path "${targetPath}": symlink nesting depth exceeded.`);
+  }
   const abs = path.resolve(targetPath);
   const tailSegments: string[] = [];
   let cursor = abs;
 
-  while (!fs.existsSync(cursor)) {
+  while (true) {
+    let lstat: fs.Stats | null = null;
+    try {
+      lstat = fs.lstatSync(cursor);
+    } catch {
+      lstat = null;
+    }
+
+    if (lstat !== null) {
+      if (lstat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cursor);
+        const resolvedLink = path.resolve(path.dirname(cursor), linkTarget);
+        const nextCandidate =
+          tailSegments.length > 0 ? path.join(resolvedLink, ...tailSegments) : resolvedLink;
+        return resolveRealCandidate(nextCandidate, depth + 1);
+      }
+      const realBase = fs.realpathSync(cursor);
+      return tailSegments.length > 0 ? path.join(realBase, ...tailSegments) : realBase;
+    }
+
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
     tailSegments.unshift(path.basename(cursor));
     cursor = parent;
   }
 
-  let realBase = cursor;
-  if (fs.existsSync(cursor)) {
-    realBase = fs.realpathSync(cursor);
-  }
-  return tailSegments.length > 0 ? path.join(realBase, ...tailSegments) : realBase;
+  return tailSegments.length > 0 ? path.join(cursor, ...tailSegments) : cursor;
 }
 
 function getAllowedRoots(): string[] {

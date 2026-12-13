@@ -26,6 +26,7 @@ const ALLOWED_IN_EDITOR_TOOLS = new Set<string>([
   "fit_viewport",
   "crop_to_content",
   "scale_canvas",
+  "resize_canvas",
   "set_tile_mode",
   "set_symmetry_guide",
   "set_onion_skinning",
@@ -38,6 +39,8 @@ const ALLOWED_IN_EDITOR_TOOLS = new Set<string>([
   "draw_rect",
   "draw_line",
   "draw_path",
+  "draw_curve",
+  "draw_9slice",
   "draw_polygon",
   "draw_ellipse",
   "draw_text",
@@ -50,6 +53,7 @@ const ALLOWED_IN_EDITOR_TOOLS = new Set<string>([
   "check_seamless_tile",
   "mirror_layer",
   "transform_cel",
+  "align_cel",
   "rotate_cel",
   // Inspection & QA
   "get_pixel",
@@ -59,6 +63,7 @@ const ALLOWED_IN_EDITOR_TOOLS = new Set<string>([
   "get_palette_usage",
   "clean_isolated_pixels",
   "validate_sprite",
+  "audit_pixel_art",
   "get_history",
   "get_canvas_snapshot",
   // Color & palette
@@ -83,6 +88,9 @@ const ALLOWED_IN_EDITOR_TOOLS = new Set<string>([
   "get_layers",
   "set_layer_opacity",
   "set_layer_blend_mode",
+  "set_layer_clipping_mask",
+  "set_layer_locked",
+  "set_layer_parent",
   "set_layer_visibility",
   "set_layer_name",
   "reorder_layers",
@@ -118,7 +126,32 @@ const GUARDED_FILE_OUTPUT_TOOLS = new Set<string>([
   "export_animation",
   "export_gif",
   "export_apng",
+  "export_aseprite_json",
 ]);
+
+function checkPixelArrayLimit(index: number, tool: string, fieldName: string, raw: unknown): void {
+  let arr: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return;
+    }
+  }
+  if (Array.isArray(arr) && arr.length > MAX_FLAT_PIXEL_ELEMENTS) {
+    throw new Error(
+      `operations[${index}] (${tool}): '${fieldName}' array length (${arr.length}) exceeds maximum safe limit (${MAX_FLAT_PIXEL_ELEMENTS} elements).`
+    );
+  }
+}
+
+function assertOptionalString(index: number, tool: string, field: string, value: unknown): string {
+  if (value === undefined) return "";
+  if (typeof value !== "string") {
+    throw new Error(`operations[${index}] (${tool}): '${field}' must be a string.`);
+  }
+  return value.trim();
+}
 
 function sanitizeBatchOperation(
   index: number,
@@ -137,37 +170,54 @@ function sanitizeBatchOperation(
   }
 
   if (tool === "draw_pixels_fast" || tool === "draw_pixels") {
-    const flat = (params.data ?? params.flat_pixels) as unknown;
-    if (Array.isArray(flat) && flat.length > MAX_FLAT_PIXEL_ELEMENTS) {
-      throw new Error(
-        `operations[${index}] (${tool}): flat pixel array exceeds maximum safe limit (${MAX_FLAT_PIXEL_ELEMENTS} elements).`
-      );
-    }
+    checkPixelArrayLimit(index, tool, "data", params.data);
+    checkPixelArrayLimit(index, tool, "flat_pixels", params.flat_pixels);
+    checkPixelArrayLimit(index, tool, "pixels", params.pixels);
   }
 
   if (tool === "save_project") {
-    if (typeof params.path === "string" && params.path.trim() !== "") {
-      params.path = resolveSafeOutputFile(params.path, [".pxo"], `operations[${index}].params.path`);
+    if (params.path !== undefined) {
+      const p = assertOptionalString(index, tool, "path", params.path);
+      if (p !== "") {
+        params.path = resolveSafeOutputFile(p, [".pxo"], `operations[${index}].params.path`);
+      }
     }
   } else if (tool === "export_image") {
-    if (typeof params.path !== "string" || params.path.trim() === "") {
+    const p = assertOptionalString(index, tool, "path", params.path);
+    if (p === "") {
       throw new Error(`operations[${index}] (export_image): Missing required 'path'.`);
     }
-    params.path = resolveSafeOutputFile(params.path, [".png"], `operations[${index}].params.path`);
+    params.path = resolveSafeOutputFile(p, [".png"], `operations[${index}].params.path`);
   } else if (tool === "export_gif") {
-    if (typeof params.path !== "string" || params.path.trim() === "") {
+    const p = assertOptionalString(index, tool, "path", params.path);
+    if (p === "") {
       throw new Error(`operations[${index}] (export_gif): Missing required 'path'.`);
     }
-    params.path = resolveSafeOutputFile(params.path, [".gif"], `operations[${index}].params.path`);
+    params.path = resolveSafeOutputFile(p, [".gif"], `operations[${index}].params.path`);
   } else if (tool === "export_apng") {
-    if (typeof params.path !== "string" || params.path.trim() === "") {
+    const p = assertOptionalString(index, tool, "path", params.path);
+    if (p === "") {
       throw new Error(`operations[${index}] (export_apng): Missing required 'path'.`);
     }
-    params.path = resolveSafeOutputFile(params.path, [".apng", ".png"], `operations[${index}].params.path`);
+    params.path = resolveSafeOutputFile(p, [".apng", ".png"], `operations[${index}].params.path`);
+  } else if (tool === "export_aseprite_json") {
+    const dirStr = assertOptionalString(index, tool, "target_dir", params.target_dir);
+    if (dirStr === "") {
+      throw new Error(`operations[${index}] (export_aseprite_json): Missing required 'target_dir'.`);
+    }
+    const safeDir = resolveSafeDirectory(dirStr, `operations[${index}].params.target_dir`);
+    params.target_dir = safeDir;
+    const rawBase = assertOptionalString(index, tool, "base_name", params.base_name);
+    if (rawBase !== "") {
+      const safeBase = sanitizeAssetName(rawBase, `operations[${index}].params.base_name`);
+      resolveSafeOutputFile(nodePath.join(safeDir, `${safeBase}.png`), [".png"], `operations[${index}].params.base_name`);
+      resolveSafeOutputFile(nodePath.join(safeDir, `${safeBase}.json`), [".json"], `operations[${index}].params.base_name`);
+      params.base_name = safeBase;
+    }
   } else if (tool === "export_animation") {
-    const mode = typeof params.mode === "string" ? params.mode : "frames";
-    const exactPath = typeof params.exact_path === "string" ? params.exact_path.trim() : "";
-    const exactFilename = typeof params.exact_filename === "string" ? params.exact_filename.trim() : "";
+    const mode = params.mode === undefined ? "frames" : assertOptionalString(index, tool, "mode", params.mode);
+    const exactPath = assertOptionalString(index, tool, "exact_path", params.exact_path);
+    const exactFilename = assertOptionalString(index, tool, "exact_filename", params.exact_filename);
     if (exactPath !== "") {
       if (mode !== "spritesheet") {
         throw new Error(`operations[${index}] (export_animation): 'exact_path' is only supported in 'spritesheet' mode.`);
@@ -175,10 +225,11 @@ function sanitizeBatchOperation(
       const norm = exactPath.toLowerCase().endsWith(".png") ? exactPath : `${exactPath}.png`;
       params.exact_path = resolveSafeOutputFile(norm, [".png"], `operations[${index}].params.exact_path`);
     } else {
-      if (typeof params.path !== "string" || params.path.trim() === "") {
+      const dirStr = assertOptionalString(index, tool, "path", params.path);
+      if (dirStr === "") {
         throw new Error(`operations[${index}] (export_animation): Missing required 'path' directory.`);
       }
-      const safeDir = resolveSafeDirectory(params.path, `operations[${index}].params.path`);
+      const safeDir = resolveSafeDirectory(dirStr, `operations[${index}].params.path`);
       params.path = safeDir;
       if (exactFilename !== "") {
         if (mode !== "spritesheet") {
@@ -192,8 +243,11 @@ function sanitizeBatchOperation(
           `operations[${index}].params.exact_filename`
         );
         delete params.exact_filename;
-      } else if (typeof params.prefix === "string" && params.prefix.trim() !== "") {
-        params.prefix = sanitizeAssetName(params.prefix, `operations[${index}].params.prefix`);
+      } else if (params.prefix !== undefined) {
+        const rawPrefix = assertOptionalString(index, tool, "prefix", params.prefix);
+        if (rawPrefix !== "") {
+          params.prefix = sanitizeAssetName(rawPrefix, `operations[${index}].params.prefix`);
+        }
       }
     }
   }
@@ -265,7 +319,45 @@ export function registerBatchTools(server: McpServer): void {
         ];
         for (const r of resList) {
           if (r.success) {
-            lines.push(`  [${r.index}] ✅ ${r.tool}`);
+            let summary = "";
+            if (r.data && typeof r.data === "object") {
+              const compact: Record<string, unknown> = {};
+              const pickKeys = [
+                "layer_index",
+                "layer_id",
+                "new_layer_id",
+                "index",
+                "frame",
+                "frames_processed",
+                "new_frame",
+                "total_frames",
+                "pixels_drawn",
+                "drawn",
+                "outline_pixels",
+                "replaced_pixels",
+                "remapped_pixels",
+                "isolated_pixels_cleaned",
+                "new_size",
+                "blend_mode_name",
+                "clipping_mask",
+                "locked",
+                "parent_name",
+                "angle",
+                "algorithm",
+                "status",
+                "total_issues",
+                "path",
+                "png_path",
+                "json_path",
+              ];
+              for (const k of pickKeys) {
+                if (r.data[k] !== undefined) compact[k] = r.data[k];
+              }
+              if (Object.keys(compact).length > 0) {
+                summary = ` -> ${JSON.stringify(compact)}`;
+              }
+            }
+            lines.push(`  [${r.index}] ✅ ${r.tool}${summary}`);
           } else {
             lines.push(`  [${r.index}] ❌ ${r.tool}: ${r.error ?? "Failed"}`);
           }

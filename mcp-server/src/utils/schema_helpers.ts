@@ -13,7 +13,7 @@ import { z } from "zod";
  * Non-integer floating point numbers are automatically rounded via Math.round.
  */
 export const coerceInt = (min?: number, max?: number) => {
-  let numSchema = z.coerce.number().int();
+  let numSchema = z.number().int();
   if (min !== undefined) numSchema = numSchema.min(min);
   if (max !== undefined) numSchema = numSchema.max(max);
 
@@ -23,6 +23,7 @@ export const coerceInt = (min?: number, max?: number) => {
     }
     if (typeof val === "string") {
       const trimmed = val.trim();
+      if (trimmed.length === 0) return val;
       const num = Number(trimmed);
       if (!Number.isNaN(num) && Number.isFinite(num)) {
         return Math.round(num);
@@ -34,12 +35,27 @@ export const coerceInt = (min?: number, max?: number) => {
 
 /**
  * Coerces float values from number or string ("1.5" -> 1.5).
+ * Rejects empty/whitespace strings, null, and booleans.
  */
 export const coerceFloat = (min?: number, max?: number) => {
-  let schema = z.coerce.number();
+  let schema = z.number();
   if (min !== undefined) schema = schema.min(min);
   if (max !== undefined) schema = schema.max(max);
-  return schema;
+
+  return z.preprocess((val) => {
+    if (typeof val === "number" && !Number.isNaN(val) && Number.isFinite(val)) {
+      return val;
+    }
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length === 0) return val;
+      const num = Number(trimmed);
+      if (!Number.isNaN(num) && Number.isFinite(num)) {
+        return num;
+      }
+    }
+    return val;
+  }, schema);
 };
 
 /**
@@ -139,8 +155,16 @@ export const safePointsArray = (minPoints: number = 3) =>
         const rawX = (pt as Record<string, unknown>).x;
         const rawY = (pt as Record<string, unknown>).y;
 
-        const numX = typeof rawX === "number" ? rawX : Number(rawX);
-        const numY = typeof rawY === "number" ? rawY : Number(rawY);
+        const parseCoord = (raw: unknown): number => {
+          if (typeof raw === "number") return raw;
+          if (typeof raw === "string") {
+            const tr = raw.trim();
+            return tr.length > 0 ? Number(tr) : Number.NaN;
+          }
+          return Number.NaN;
+        };
+        const numX = parseCoord(rawX);
+        const numY = parseCoord(rawY);
 
         if (rawX === undefined || rawX === null || Number.isNaN(numX) || !Number.isFinite(numX)) {
           const start = Math.max(0, i - 2);
@@ -175,7 +199,10 @@ export const safePointsArray = (minPoints: number = 3) =>
  * - Layer name ("Sky", "Milky Way", "Cabin Glow")
  */
 export const layerHandleSchema = z
-  .union([coerceInt(), z.string()])
+  .union([
+    z.number().int().min(0),
+    z.string().trim().min(1, "Layer identifier must not be empty"),
+  ])
   .optional()
   .describe("Target layer index (0-based integer), stable layer ID, or layer name (defaults to active layer)");
 

@@ -1,6 +1,6 @@
 {
   "name": "pix-mcp",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "MCP server that bridges AI assistants with Pixelorama for pixel art creation",
   "type": "module",
   "main": "dist/index.js",

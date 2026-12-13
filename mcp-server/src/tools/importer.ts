@@ -1,277 +1,170 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import * as fs from "fs";
-import * as zlib from "zlib";
 import { sendCommand } from "../bridge/pixelorama_client.js";
 import { coerceInt, coerceFloat, coerceBool, safeJsonArray, layerHandleSchema } from "../utils/schema_helpers.js";
 import { resolveSafeInputFile } from "../utils/path_guard.js";
 
-// Helper: Paeth Predictor for raw PNG scanline filtering
-function paethPredictor(a: number, b: number, c: number): number {
-  const p = a + b - c;
-  const pa = Math.abs(p - a);
-  const pb = Math.abs(p - b);
-  const pc = Math.abs(p - c);
-  if (pa <= pb && pa <= pc) return a;
-  if (pb <= pc) return b;
-  return c;
-}
-
-interface DecodedPNG {
-  width: number;
-  height: number;
-  bpp: number;
-  data: Buffer;
-}
-
-// Lightweight zero-dependency PNG decoder
-function decodePNG(buffer: Buffer): DecodedPNG {
-  const signature = buffer.subarray(0, 8).toString("hex");
-  if (signature !== "89504e470d0a1a0a") {
-    throw new Error("Not a valid PNG file signature.");
-  }
-
-  let offset = 8;
-  let width = 0;
-  let height = 0;
-  let colorType = 0;
-  let bpp = 4;
-  const idatBuffers: Buffer[] = [];
-
-  while (offset < buffer.length) {
-    const length = buffer.readUInt32BE(offset);
-    const type = buffer.subarray(offset + 4, offset + 8).toString("ascii");
-    const data = buffer.subarray(offset + 8, offset + 8 + length);
-    offset += length + 12;
-
-    if (type === "IHDR") {
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      colorType = data.readUInt8(9);
-      bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
-      if (bpp === 0) {
-        throw new Error("Only standard RGB (colorType=2) or RGBA (colorType=6) PNGs are supported.");
-      }
-    } else if (type === "IDAT") {
-      idatBuffers.push(data);
-    } else if (type === "IEND") {
-      break;
-    }
-  }
-
-  const compressed = Buffer.concat(idatBuffers);
-  const inflated = zlib.inflateSync(compressed);
-
-  const out = Buffer.alloc(width * height * bpp);
-  const rowSize = width * bpp;
-  let pos = 0;
-
-  for (let y = 0; y < height; y++) {
-    const filter = inflated[pos++];
-    for (let x = 0; x < rowSize; x++) {
-      const raw = inflated[pos++];
-      const left = x >= bpp ? out[y * rowSize + x - bpp] : 0;
-      const up = y > 0 ? out[(y - 1) * rowSize + x] : 0;
-      const upLeft = x >= bpp && y > 0 ? out[(y - 1) * rowSize + x - bpp] : 0;
-
-      let val = raw;
-      if (filter === 1) val += left;
-      else if (filter === 2) val += up;
-      else if (filter === 3) val += Math.floor((left + up) / 2);
-      else if (filter === 4) val += paethPredictor(left, up, upLeft);
-
-      out[y * rowSize + x] = val & 0xff;
-    }
-  }
-
-  return { width, height, bpp, data: out };
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  return "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
-}
-
-function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace("#", "");
-  const num = parseInt(clean, 16);
-  return {
-    r: (num >> 16) & 255,
-    g: (num >> 8) & 255,
-    b: num & 255,
-  };
-}
-
-function colorDistance(r1: number, g1: number, b1: number, r2: number, g2: number, b2: number): number {
-  return Math.hypot(r1 - r2, g1 - g2, b1 - b2);
-}
-
-// Built-in palettes for optional color quantization
-const QUANT_PALETTES: Record<string, Array<{ r: number; g: number; b: number; hex: string }>> = {
+const BUILTIN_QUANT_PALETTES: Record<string, string[]> = {
   pico8: [
     "#000000", "#1d2b53", "#7e2553", "#008751", "#ab5236", "#5f574f", "#c2c3c7", "#fff1e8",
     "#ff004d", "#ffa300", "#ffec27", "#00e436", "#29adff", "#83769c", "#ff77a8", "#ffccaa",
-  ].map((h) => ({ ...hexToRgb(h), hex: h })),
-  gameboy: [
-    "#0f380f", "#306230", "#8bac0f", "#9bbc0f",
-  ].map((h) => ({ ...hexToRgb(h), hex: h })),
-  nes: [
-    "#000000", "#6060ff", "#d82800", "#fc9838", "#f8f8f8", "#503000", "#009038", "#fce038",
-  ].map((h) => ({ ...hexToRgb(h), hex: h })),
+  ],
+  gameboy: ["#0f380f", "#306230", "#8bac0f", "#9bbc0f"],
+  nes: ["#000000", "#6060ff", "#d82800", "#fc9838", "#f8f8f8", "#503000", "#009038", "#fce038"],
 };
-
-function quantizeToPalette(r: number, g: number, b: number, paletteKey: string): string {
-  const palette = QUANT_PALETTES[paletteKey.toLowerCase()];
-  if (!palette) return rgbToHex(r, g, b);
-
-  let closestHex = palette[0].hex;
-  let minDist = Infinity;
-  for (const entry of palette) {
-    const dist = colorDistance(r, g, b, entry.r, entry.g, entry.b);
-    if (dist < minDist) {
-      minDist = dist;
-      closestHex = entry.hex;
-    }
-  }
-  return closestHex;
-}
 
 export function registerImporterTools(server: McpServer): void {
   server.tool(
     "import_image",
-    "Import any PNG image file into Pixelorama as pixel art. Automatically detects and strips the background, handles optional color quantization to a retro palette, downscales cleanly if requested, and streams pixels with transparency into Pixelorama.",
+    "Import any PNG (including indexed/palette PNGs and grayscale), WebP, JPG, or BMP image natively via Godot Image.load_from_file() in a single atomic undoable commit. Supports border flood-fill background removal (preserves interior highlights!), nearest or majority-vote pixel-art downscaling, and OKLab palette quantization (built-in retro presets or any named Pixelorama palette like 'active').",
     {
-      file_path: z.string().describe("Absolute file path to the PNG image (e.g. '/path/to/character.png')"),
-      target_width: coerceInt(8, 1024)
+      file_path: z.string().describe("Absolute file path to the image (.png, .webp, .jpg, .jpeg, .bmp)"),
+      target_width: coerceInt(1, 2048)
         .optional()
-        .describe("Optional target width in pixels to downscale the sprite"),
-      target_height: coerceInt(8, 1024)
+        .describe("Optional target width in pixels to resize/downscale the sprite"),
+      target_height: coerceInt(1, 2048)
         .optional()
-        .describe("Optional target height in pixels to downscale the sprite"),
+        .describe("Optional target height in pixels to resize/downscale the sprite"),
+      downscale_mode: z
+        .enum(["nearest", "majority"])
+        .default("nearest")
+        .describe("Downscaling mode: 'nearest' (default) or 'majority' (majority-vote pixel-art downscaler)"),
       remove_background: coerceBool()
-        .default(true)
-        .describe("If true, auto-detects and strips the background color"),
+        .default(false)
+        .describe("If true, strips contiguous background connected to image borders via OKLab flood-fill (protects matching interior pixels)"),
+      bg_color: z
+        .string()
+        .optional()
+        .describe("Optional explicit background hex color to strip (defaults to top-left corner pixel)"),
       tolerance: coerceFloat(0, 100)
-        .default(20)
-        .describe("Color distance tolerance for background removal (higher = cleans more edge halo)"),
+        .default(8)
+        .describe("Background removal tolerance: 0..1 OKLab distance (or 0..100 legacy scale auto-normalized)"),
       banned_colors: safeJsonArray(z.string())
         .optional()
-        .describe("Optional list of additional hex colors to treat as background and strip"),
+        .describe("Deprecated legacy alias (ignored in border flood-fill unless bg_color is unset; first color used as bg_color)"),
       palette: z
         .string()
         .optional()
-        .describe("Optional retro palette to quantize colors to ('pico8', 'gameboy', 'nes', or leave empty for original colors)"),
+        .describe("Optional palette to quantize colors to ('pico8', 'gameboy', 'nes', 'active', or any Pixelorama palette name)"),
+      palette_colors: safeJsonArray(z.string())
+        .optional()
+        .describe("Optional custom hex color array to quantize onto"),
       create_new_canvas: coerceBool()
         .default(true)
-        .describe("If true, creates a new canvas with the image dimensions. If false, draws onto current canvas."),
+        .describe("If true, creates a new canvas sized to the imported image. If false, draws onto current canvas."),
       canvas_name: z
         .string()
         .default("Imported Sprite")
         .describe("Canvas name if creating a new canvas"),
+      offset_x: coerceInt(-2048, 2048).optional().describe("Optional X placement offset when importing into an existing canvas"),
+      offset_y: coerceInt(-2048, 2048).optional().describe("Optional Y placement offset when importing into an existing canvas"),
+      layer: layerHandleSchema.describe("Optional target layer index, ID, or name"),
+      frame: coerceInt(0).optional().describe("Optional target frame index"),
+      clear_layer: coerceBool().optional().describe("Clear target cel before placing imported image"),
+      fit_to_canvas: coerceBool().optional().describe("Fit imported image to existing canvas size when create_new_canvas=false"),
     },
     async ({
       file_path,
       target_width,
       target_height,
+      downscale_mode,
       remove_background,
+      bg_color,
       tolerance,
       banned_colors,
       palette,
+      palette_colors,
       create_new_canvas,
       canvas_name,
+      offset_x,
+      offset_y,
+      layer,
+      frame,
+      clear_layer,
+      fit_to_canvas,
     }) => {
       let safeFilePath: string;
       try {
-        safeFilePath = resolveSafeInputFile(file_path, [".png"], undefined, "file_path");
+        safeFilePath = resolveSafeInputFile(
+          file_path,
+          [".png", ".webp", ".jpg", ".jpeg", ".bmp"],
+          undefined,
+          "file_path"
+        );
       } catch (err) {
         return {
           content: [{ type: "text" as const, text: `❌ ${err instanceof Error ? err.message : String(err)}` }],
         };
       }
 
-      let img: DecodedPNG;
-      try {
-        const fileBuffer = fs.readFileSync(safeFilePath);
-        img = decodePNG(fileBuffer);
-      } catch (err) {
+      let createdCanvas = false;
+      if (create_new_canvas) {
+        const createRes = await sendCommand("create_canvas", {
+          width: target_width ?? 64,
+          height: target_height ?? 64,
+          name: canvas_name,
+        });
+        if (!createRes.success) {
+          return {
+            content: [{ type: "text" as const, text: `❌ Failed to create canvas for import: ${createRes.error}` }],
+          };
+        }
+        createdCanvas = true;
+      }
+
+      // Normalize legacy 1..100 tolerance scale to OKLab 0..1 while keeping 0..0.99 as direct OKLab distance
+      const bgTol = tolerance >= 1.0 ? Math.min(1.0, tolerance / 100.0) : tolerance;
+
+      const params: Record<string, unknown> = {
+        path: safeFilePath,
+        downscale_mode,
+        remove_bg: remove_background,
+        bg_tolerance: bgTol,
+        resize_canvas: create_new_canvas,
+      };
+      if (target_width !== undefined) params.target_width = target_width;
+      if (target_height !== undefined) params.target_height = target_height;
+      if (bg_color !== undefined) {
+        params.bg_color = bg_color;
+      } else if (banned_colors && banned_colors.length > 0) {
+        params.bg_color = banned_colors[0];
+      }
+      if (palette_colors && palette_colors.length > 0) {
+        params.palette_colors = palette_colors;
+      } else if (palette && palette.trim() !== "") {
+        const key = palette.trim().toLowerCase();
+        if (BUILTIN_QUANT_PALETTES[key]) {
+          params.palette_colors = BUILTIN_QUANT_PALETTES[key];
+        } else {
+          params.palette = palette;
+        }
+      }
+      if (offset_x !== undefined) params.offset_x = offset_x;
+      if (offset_y !== undefined) params.offset_y = offset_y;
+      if (layer !== undefined && !create_new_canvas) params.layer = layer;
+      if (frame !== undefined && !create_new_canvas) params.frame = frame;
+      if (clear_layer !== undefined) params.clear_layer = clear_layer;
+      if (fit_to_canvas !== undefined) params.fit_to_canvas = fit_to_canvas;
+
+      const res = await sendCommand("import_image", params);
+      if (!res.success || !res.data) {
+        if (createdCanvas) {
+          await sendCommand("close_canvas", { replace_with_blank: true });
+        }
         return {
-          content: [
-            {
-              type: "text" as const,
-              text: `❌ Failed to decode PNG: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          ],
+          content: [{ type: "text" as const, text: `❌ Failed to import image: ${res.error ?? "Unknown error"}` }],
         };
       }
 
-      const origW = img.width;
-      const origH = img.height;
-      const bpp = img.bpp;
-      const rawData = img.data;
-
-      const outW = target_width ?? origW;
-      const outH = target_height ?? origH;
-
-      // Sample background colors from corners
-      const bg1 = { r: rawData[0], g: rawData[1], b: rawData[2] };
-      const bannedRgbList = (banned_colors ?? []).map(hexToRgb);
-
-      if (create_new_canvas) {
-        await sendCommand("create_canvas", { width: outW, height: outH, name: canvas_name });
-      }
-
-      const pixels: Array<{ x: number; y: number; color: string }> = [];
-
-      for (let y = 0; y < outH; y++) {
-        for (let x = 0; x < outW; x++) {
-          // Nearest-neighbor sampling from original coordinates
-          const srcX = Math.min(Math.floor((x / outW) * origW), origW - 1);
-          const srcY = Math.min(Math.floor((y / outH) * origH), origH - 1);
-          const i = (srcY * origW + srcX) * bpp;
-
-          const r = rawData[i];
-          const g = rawData[i + 1];
-          const b = rawData[i + 2];
-          const a = bpp === 4 ? rawData[i + 3] : 255;
-
-          if (a <= 10) continue; // transparent in source
-
-          if (remove_background) {
-            const distToBg = colorDistance(r, g, b, bg1.r, bg1.g, bg1.b);
-            if (distToBg <= tolerance) continue;
-
-            let matchesBanned = false;
-            for (const banned of bannedRgbList) {
-              if (colorDistance(r, g, b, banned.r, banned.g, banned.b) <= tolerance) {
-                matchesBanned = true;
-                break;
-              }
-            }
-            if (matchesBanned) continue;
-          }
-
-          const hex = palette ? quantizeToPalette(r, g, b, palette) : rgbToHex(r, g, b);
-          pixels.push({ x, y, color: hex });
-        }
-      }
-
-      // Stream in batches of 2500
-      const BATCH_SIZE = 2500;
-      let drawn = 0;
-      for (let i = 0; i < pixels.length; i += BATCH_SIZE) {
-        const batch = pixels.slice(i, i + BATCH_SIZE);
-        const res = await sendCommand("draw_pixels", { pixels: batch });
-        if (res.success && res.data) {
-          drawn += (res.data.drawn as number) ?? batch.length;
-        }
-      }
-
       await sendCommand("fit_viewport", {});
-
+      const d = res.data;
+      const orig = d.original_size as number[];
+      const imp = d.imported_size as number[];
       return {
         content: [
           {
             type: "text" as const,
-            text: `✅ Image imported successfully: "${file_path}"\n- Dimensions: ${outW}×${outH} pixels (source was ${origW}×${origH})\n- Pixels drawn: ${drawn} / ${pixels.length}\n- Background stripped: ${remove_background ? `Yes (tolerance: ${tolerance})` : "No"}\n- Palette: ${palette ?? "original"}`,
+            text: `✅ Image imported natively: "${file_path}"\n- Dimensions: ${imp[0]}×${imp[1]} px (source: ${orig[0]}×${orig[1]} px, mode: ${downscale_mode})\n- Opaque pixels drawn: ${d.pixels_drawn}\n- Border bg removal: ${d.remove_bg ? "Yes" : "No"}\n- Palette quantization: ${d.quantized_colors > 0 ? `${d.quantized_colors} colors (${palette ?? "custom"})` : "original"}`,
           },
         ],
       };
@@ -286,7 +179,7 @@ export function registerImporterTools(server: McpServer): void {
       frame_width: coerceInt(1).default(32).describe("Width of a single animation frame in pixels"),
       frame_height: coerceInt(1).default(32).describe("Height of a single animation frame in pixels"),
       start_frame: coerceInt(0).default(0).describe("Starting frame index in timeline to place imported frames"),
-      max_frames: coerceInt(1).optional().describe("Maximum number of frames to import (-1 or omitted for all)"),
+      max_frames: coerceInt(1).optional().describe("Maximum number of frames to import (omit for all)"),
       layer: layerHandleSchema.describe("Target layer index, stable layer ID, or layer name to import frames onto (defaults to active layer)"),
     },
     async ({ path, frame_width, frame_height, start_frame, max_frames, layer }) => {

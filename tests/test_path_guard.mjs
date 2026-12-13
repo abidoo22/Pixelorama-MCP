@@ -56,11 +56,19 @@ try {
   assertThrows(() => resolveSafeInputFile("/dev/zero", [".png"], undefined, "file_path"), "/dev/zero blocked");
   console.log("✅ [3/5] System dirs, sensitive dot-folders (.ssh/.git/.config), and wrong extensions blocked");
 
-  // 4. Symlinks pointing into restricted directories are caught and blocked
+  // 4. Symlinks (both existing AND dangling!) pointing into restricted directories are caught and blocked
   const symToEtc = path.join(tmpRoot, "innocent_link");
   fs.symlinkSync("/etc", symToEtc);
   assertThrows(() => resolveSafeDirectory(path.join(symToEtc, "sub"), "target_dir"), "symlink to /etc blocked");
-  console.log("✅ [4/5] Symlink escape into restricted directory blocked");
+
+  const danglingToEtc = path.join(tmpRoot, "dangling_etc_link");
+  fs.symlinkSync("/etc/nonexistent_pix_mcp_target_dir", danglingToEtc);
+  assertThrows(() => resolveSafeDirectory(danglingToEtc, "target_dir"), "dangling symlink to /etc blocked");
+  assertThrows(
+    () => resolveSafeOutputFile(path.join(danglingToEtc, "out.png"), [".png"], "export_path"),
+    "dangling symlink output file under /etc blocked"
+  );
+  console.log("✅ [4/5] Existing and dangling symlink escapes into restricted directories blocked");
 
   // 5. Optional PIXELORAMA_MCP_ALLOWED_DIRS confines reads and writes when configured
   const allowedSubdir = path.join(tmpRoot, "allowed_workspace");

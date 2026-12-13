@@ -10,7 +10,7 @@ import { z } from "zod";
 import * as fs from "fs";
 import * as path from "path";
 import { sendCommand } from "../bridge/pixelorama_client.js";
-import { coerceInt, coerceBool } from "../utils/schema_helpers.js";
+import { coerceInt, coerceBool, layerHandleSchema } from "../utils/schema_helpers.js";
 import { resolveSafeOutputFile } from "../utils/path_guard.js";
 
 export function registerTilemapTools(server: McpServer): void {
@@ -71,13 +71,17 @@ export function registerTilemapTools(server: McpServer): void {
 
   server.tool(
     "export_tileset",
-    "Export the active canvas as a tileset PNG image and optionally generate a JSON metadata file defining tile coordinates, tile IDs, and collision flags.",
+    "Export the active canvas as a tileset PNG image with optional anti-bleed edge extrusion, empty-tile skipping, collision layer scanning, and JSON metadata.",
     {
       export_path: z.string().describe("Absolute file path for the tileset PNG (e.g. '/path/to/dungeon_tiles.png')"),
-      tile_size: coerceInt(8, 128).default(16).describe("Tile size in pixels"),
+      tile_size: coerceInt(8, 128).default(16).describe("Tile width/height in pixels"),
+      tile_height: coerceInt(8, 128).optional().describe("Optional distinct tile height (defaults to tile_size)"),
+      extrude_margin: coerceInt(0, 2).default(0).describe("Anti-bleed edge extrusion margin per tile (0..2 px)"),
+      skip_empty: coerceBool().default(true).describe("Skip fully transparent grid cells in JSON metadata (default: true)"),
+      collision_layer: layerHandleSchema.optional().describe("Optional collision mask layer to scan per-tile collision rects"),
       generate_metadata: coerceBool().default(true).describe("If true, generates a .json metadata file alongside the PNG"),
     },
-    async ({ export_path, tile_size, generate_metadata }) => {
+    async ({ export_path, tile_size, tile_height, extrude_margin, skip_empty, collision_layer, generate_metadata }) => {
       let safeExportPath: string;
       try {
         safeExportPath = resolveSafeOutputFile(export_path, [".png"], "export_path");
@@ -90,59 +94,75 @@ export function registerTilemapTools(server: McpServer): void {
         return { content: [{ type: "text" as const, text: `❌ No active canvas: ${infoRes.error}` }] };
       }
 
-      const d = infoRes.data;
-      const width = d.width as number;
-      const height = d.height as number;
-      const cols = Math.floor(width / tile_size);
-      const rows = Math.floor(height / tile_size);
-      const totalTiles = cols * rows;
-
-      // Ensure directory exists
       const targetDir = path.dirname(safeExportPath);
       if (!fs.existsSync(targetDir)) {
         fs.mkdirSync(targetDir, { recursive: true });
       }
 
-      const exportRes = await sendCommand("export_image", { path: safeExportPath, frame: 0 });
-      if (!exportRes.success) {
+      const tileH = tile_height ?? tile_size;
+      const sheetParams: Record<string, unknown> = {
+        png_path: safeExportPath,
+        tile_width: tile_size,
+        tile_height: tileH,
+        extrude_margin,
+        skip_empty,
+      };
+      if (collision_layer !== undefined) sheetParams.collision_layer = collision_layer;
+
+      const exportRes = await sendCommand("export_tileset_sheet", sheetParams);
+      if (!exportRes.success || !exportRes.data) {
         return { content: [{ type: "text" as const, text: `❌ Failed to export tileset image: ${exportRes.error}` }] };
       }
+
+      const ed = exportRes.data;
+      const tilesList = (ed.tiles as Array<{
+        col: number;
+        row: number;
+        x: number;
+        y: number;
+        collision_rect: { x: number; y: number; w: number; h: number } | null;
+      }>) ?? [];
 
       let metadataFile = "";
       if (generate_metadata) {
         const metadata = {
-          tileset_name: d.name,
+          tileset_name: infoRes.data.name,
           image: path.basename(safeExportPath),
-          image_width: width,
-          image_height: height,
-          tile_size: tile_size,
-          columns: cols,
-          rows: rows,
-          total_tiles: totalTiles,
-          tiles: [] as Array<{ id: number; x: number; y: number; col: number; row: number }>,
+          image_width: ed.width,
+          image_height: ed.height,
+          tile_width: tile_size,
+          tile_height: tileH,
+          extrude_margin,
+          margins: ed.margins,
+          separation: ed.separation,
+          columns: ed.columns,
+          rows: ed.rows,
+          total_tiles: tilesList.length,
+          tiles: tilesList.map((t, idx) => ({
+            id: idx,
+            x: t.x,
+            y: t.y,
+            col: t.col,
+            row: t.row,
+            ...(t.collision_rect ? { collision_rect: t.collision_rect } : {}),
+          })),
         };
 
-        for (let r = 0; r < rows; r++) {
-          for (let c = 0; c < cols; c++) {
-            metadata.tiles.push({
-              id: r * cols + c,
-              x: c * tile_size,
-              y: r * tile_size,
-              col: c,
-              row: r,
-            });
-          }
-        }
-
         const parsed = path.parse(safeExportPath);
-        const jsonPath = path.join(parsed.dir, `${parsed.name}.json`);
+        let jsonPath: string;
+        try {
+          jsonPath = resolveSafeOutputFile(path.join(parsed.dir, `${parsed.name}.json`), [".json"], "metadata_path");
+        } catch (err) {
+          return { content: [{ type: "text" as const, text: `❌ ${err instanceof Error ? err.message : String(err)}` }] };
+        }
         fs.writeFileSync(jsonPath, JSON.stringify(metadata, null, 2), "utf-8");
         metadataFile = jsonPath;
       }
 
-      const text = `✅ Tileset exported successfully!\n` +
-        `- Image: ${safeExportPath} (${width}×${height} px)\n` +
-        `- Tiles: ${totalTiles} tiles (${cols}×${rows} grid of ${tile_size}×${tile_size} px)` +
+      const text =
+        `✅ Tileset exported successfully!\n` +
+        `- Image: ${safeExportPath} (${ed.width}×${ed.height} px${extrude_margin > 0 ? `, extruded ${extrude_margin}px` : ""})\n` +
+        `- Tiles: ${tilesList.length} tile(s) (${ed.columns}×${ed.rows} grid of ${tile_size}×${tileH} px)` +
         (metadataFile ? `\n- Metadata: ${metadataFile}` : "");
 
       return { content: [{ type: "text" as const, text }] };

@@ -64,12 +64,20 @@ export function registerLayerTools(server: McpServer): void {
           locked: boolean;
           opacity: number;
           blend_mode: number;
+          blend_mode_name?: string;
+          clipping_mask?: boolean;
+          parent_index?: number;
+          parent_name?: string;
           type: string;
         }>;
         const layerList = layers
           .map((l) => {
             const idTag = l.layer_id || l.id ? ` [id:${l.layer_id ?? l.id}]` : "";
-            return `  [${l.index}]${idTag} "${l.name}" (${l.type ?? "Pixel"}) ${l.visible ? "👁" : "🚫"} Opacity:${Math.round(l.opacity * 100)}% BlendMode:${l.blend_mode}`;
+            const blendLabel = l.blend_mode_name ? `${l.blend_mode_name}(${l.blend_mode})` : String(l.blend_mode);
+            const clipTag = l.clipping_mask ? " ✂️Clip" : "";
+            const lockTag = l.locked ? " 🔒" : "";
+            const parentTag = l.parent_name ? ` (parent: "${l.parent_name}"[${l.parent_index}])` : "";
+            return `  [${l.index}]${idTag} "${l.name}" (${l.type ?? "Pixel"}) ${l.visible ? "👁" : "🚫"}${lockTag}${clipTag} Opacity:${Math.round(l.opacity * 100)}% Blend:${blendLabel}${parentTag}`;
           })
           .join("\n");
         const totalLayers = result.data.total_layers ?? layers.length;
@@ -139,11 +147,13 @@ export function registerLayerTools(server: McpServer): void {
 
   server.tool(
     "set_layer_blend_mode",
-    "Set the blend mode of a layer (0 = Normal, 1 = Erase, 2 = Darken, 3 = Multiply, 4 = Color Burn, etc.).",
+    "Set the blend mode of a layer by name (e.g. 'normal', 'multiply', 'add', 'screen', 'overlay', 'soft_light', 'darken', 'lighten', 'erase', 'pass_through') or BaseLayer.BlendModes enum integer (-2, 0..22).",
     {
       index: layerHandleSchema.describe("Target layer index (0-based), stable layer ID, or name"),
       layer: layerHandleSchema.describe("Alternative alias for index"),
-      blend_mode: coerceInt(0, 21).describe("Blend mode enum value (0 = Normal)"),
+      blend_mode: z
+        .union([z.string(), coerceInt(-2, 22)])
+        .describe("Blend mode name ('normal', 'multiply', 'add', 'screen', 'overlay', 'pass_through', etc.) or integer (-2, 0..22)"),
     },
     async ({ index, layer, blend_mode }) => {
       const target = layer ?? index;
@@ -152,7 +162,84 @@ export function registerLayerTools(server: McpServer): void {
         content: [
           {
             type: "text" as const,
-            text: result.success ? `✅ Layer ${JSON.stringify(target)} blend mode set to ${blend_mode}` : `❌ ${result.error}`,
+            text: result.success
+              ? `✅ Layer ${JSON.stringify(target)} blend mode set to ${result.data?.blend_mode_name ?? blend_mode} (${result.data?.blend_mode ?? blend_mode})`
+              : `❌ ${result.error}`,
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "set_layer_clipping_mask",
+    "Toggle clipping_mask on a layer so its pixels are non-destructively clipped to the alpha silhouette of the layer below it (ideal for clean shading, ambient occlusion, and rim lighting).",
+    {
+      index: layerHandleSchema.describe("Target layer index (0-based), stable layer ID, or name"),
+      layer: layerHandleSchema.describe("Alternative alias for index"),
+      clipping_mask: coerceBool().default(true).describe("True to enable clipping mask, false to disable"),
+    },
+    async ({ index, layer, clipping_mask }) => {
+      const target = layer ?? index;
+      const result = await sendCommand("set_layer_clipping_mask", { index: target, layer: target, clipping_mask });
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: result.success
+              ? `✅ Layer "${result.data?.name}" [${result.data?.index}] clipping_mask set to ${result.data?.clipping_mask}`
+              : `❌ ${result.error}`,
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "set_layer_locked",
+    "Lock or unlock a layer to protect completed artwork from accidental overwrites.",
+    {
+      index: layerHandleSchema.describe("Target layer index (0-based), stable layer ID, or name"),
+      layer: layerHandleSchema.describe("Alternative alias for index"),
+      locked: coerceBool().default(true).describe("True to lock layer, false to unlock"),
+    },
+    async ({ index, layer, locked }) => {
+      const target = layer ?? index;
+      const result = await sendCommand("set_layer_locked", { index: target, layer: target, locked });
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: result.success
+              ? `✅ Layer "${result.data?.name}" [${result.data?.index}] locked=${result.data?.locked}`
+              : `❌ ${result.error}`,
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "set_layer_parent",
+    "Move a layer inside a GroupLayer folder (or pass parent=null/'root' to move back to root level) using Pixelorama's native move_layers hierarchy.",
+    {
+      index: layerHandleSchema.describe("Child layer index (0-based), stable layer ID, or name"),
+      layer: layerHandleSchema.describe("Alternative alias for index"),
+      parent: z
+        .union([z.number(), z.string(), z.null()])
+        .optional()
+        .describe("Parent GroupLayer index, stable ID, or name (or null / 'root' to unparent)"),
+    },
+    async ({ index, layer, parent }) => {
+      const target = layer ?? index;
+      const result = await sendCommand("set_layer_parent", { index: target, layer: target, parent: parent ?? null });
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: result.success
+              ? `✅ Layer "${result.data?.name}" moved to index [${result.data?.index}]${result.data?.parent_name ? ` under group "${result.data.parent_name}" [${result.data.parent_index}]` : " (root level)"}`
+              : `❌ ${result.error}`,
           },
         ],
       };
@@ -246,7 +333,8 @@ export function registerLayerTools(server: McpServer): void {
         params.layer = target;
       }
       const result = await sendCommand("duplicate_layer", params);
-      const layerIdInfo = result.data?.layer_id ? ` (layer_id: "${result.data.layer_id}")` : "";
+      const newLayerId = result.data?.new_layer_id ?? result.data?.layer_id;
+      const layerIdInfo = newLayerId ? ` (layer_id: "${newLayerId}")` : "";
       return {
         content: [
           {

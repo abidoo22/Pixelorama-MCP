@@ -287,7 +287,7 @@ func _process_http_request(client: Dictionary) -> void:
 		var health := {
 			"status": "ok",
 			"server": "pix-mcp-bridge",
-			"version": "0.2.3",
+			"version": "0.3.0",
 			"pixelorama_version": _api.general.get_pixelorama_version() if _api else "unknown",
 			"api_version": _api.get_api_version() if _api else -1
 		}
@@ -334,11 +334,17 @@ func _dispatch_command_to_main_thread(body: String) -> Dictionary:
 	if not data is Dictionary:
 		return {"success": false, "error": "Request body must be a JSON object"}
 
-	var tool_name: String = data.get("tool", "")
-	var params: Dictionary = data.get("params", {})
-
+	var raw_tool: Variant = data.get("tool", "")
+	if typeof(raw_tool) != TYPE_STRING:
+		return {"success": false, "error": "Field 'tool' must be a non-empty string"}
+	var tool_name: String = str(raw_tool).strip_edges()
 	if tool_name.is_empty():
 		return {"success": false, "error": "Missing 'tool' field in request"}
+
+	var raw_params: Variant = data.get("params", {})
+	if raw_params != null and not (raw_params is Dictionary):
+		return {"success": false, "error": "Field 'params' must be a JSON object"}
+	var params: Dictionary = raw_params if (raw_params is Dictionary) else {}
 
 	var req := PendingRequest.new()
 	req.tool_name = tool_name

@@ -72,39 +72,39 @@ const BUILTIN_PALETTES: Record<string, { name: string; description: string; colo
   },
   endesga32: {
     name: "ENDESGA 32",
-    description: "Popular indie game 32-color palette with warm earthy tones",
+    description: "Popular indie game 32-color palette with warm earthy and cool shadow ramps",
     colors: [
-      { role: "black",        hex: "#be4a2f" },
-      { role: "dark-red",     hex: "#d77643" },
-      { role: "skin-dark",    hex: "#ead4aa" },
-      { role: "skin-light",   hex: "#e4a672" },
-      { role: "brown-dark",   hex: "#b86f50" },
-      { role: "brown",        hex: "#733e39" },
-      { role: "brown-darker", hex: "#3e2731" },
-      { role: "night",        hex: "#1e1d39" },
-      { role: "dark-navy",    hex: "#402751" },
-      { role: "purple",       hex: "#7a367b" },
+      { role: "rust-red",     hex: "#be4a2f" },
+      { role: "terracotta",   hex: "#d77643" },
+      { role: "cream-skin",   hex: "#ead4aa" },
+      { role: "peach-skin",   hex: "#e4a672" },
+      { role: "sienna",       hex: "#b86f50" },
+      { role: "umber",        hex: "#733e39" },
+      { role: "dark-umber",   hex: "#3e2731" },
+      { role: "night-indigo", hex: "#1e1d39" },
+      { role: "dark-violet",  hex: "#402751" },
+      { role: "plum",         hex: "#7a367b" },
       { role: "magenta",      hex: "#a23e8c" },
-      { role: "pink",         hex: "#c65197" },
-      { role: "hot-pink",     hex: "#df84a5" },
-      { role: "cream",        hex: "#b8fdbd" },
-      { role: "light-green",  hex: "#5be8c4" },
-      { role: "teal",         hex: "#1ebc73" },
-      { role: "green",        hex: "#91db69" },
-      { role: "olive",        hex: "#fbff86" },
-      { role: "yellow",       hex: "#f2d648" },
+      { role: "rose",         hex: "#c65197" },
+      { role: "blush-pink",   hex: "#df84a5" },
+      { role: "mint-pale",    hex: "#b8fdbd" },
+      { role: "aqua-mint",    hex: "#5be8c4" },
+      { role: "emerald",      hex: "#1ebc73" },
+      { role: "leaf-green",   hex: "#91db69" },
+      { role: "lemon-glow",   hex: "#fbff86" },
+      { role: "sun-yellow",   hex: "#f2d648" },
       { role: "gold",         hex: "#e6a117" },
-      { role: "orange",       hex: "#e07000" },
-      { role: "red",          hex: "#b84200" },
-      { role: "dark-brown",   hex: "#693a00" },
-      { role: "tan",          hex: "#cca133" },
+      { role: "amber-orange", hex: "#e07000" },
+      { role: "crimson-rust", hex: "#b84200" },
+      { role: "chestnut",     hex: "#693a00" },
+      { role: "ochre",        hex: "#cca133" },
       { role: "sand",         hex: "#e8d282" },
-      { role: "sky-light",    hex: "#f2f2e3" },
-      { role: "sky",          hex: "#9dc0d4" },
-      { role: "blue-mid",     hex: "#4d78a4" },
-      { role: "blue",         hex: "#245d84" },
-      { role: "dark-blue",    hex: "#0e3568" },
-      { role: "navy",         hex: "#1e1342" },
+      { role: "warm-white",   hex: "#f2f2e3" },
+      { role: "sky-pale",     hex: "#9dc0d4" },
+      { role: "slate-blue",   hex: "#4d78a4" },
+      { role: "steel-blue",   hex: "#245d84" },
+      { role: "deep-blue",    hex: "#0e3568" },
+      { role: "midnight",     hex: "#1e1342" },
       { role: "true-black",   hex: "#000000" },
     ],
   },
@@ -224,38 +224,38 @@ ${palette.colors.map((c) => `  • ${c.role}: ${c.hex}`).join("\n")}
   OR leave transparent if sprite needs a transparent background.
 
 ### 3. Layer strategy for "${description}"
-- Layer 0 (bottom): Background / environment details
-- Layer 1: Main sprite body — use \`draw_pixels\` for efficiency
-- Layer 2: Highlights / shading — set opacity to 0.6-0.8
-- Layer 3: Outline — use the darkest color (${palette.colors[0].hex})
+- Layer 0 (bottom): Background / environment details (leave transparent for game sprites)
+- Layer 1: Main sprite silhouette & flat base colors — use \`draw_pixels\` or \`eval_gdscript\`
+- Layer 2: Shading & highlights — keep 100% opaque hue-shifted palette colors (use \`generate_color_ramp\` + \`set_layer_clipping_mask\` on Layer 2 instead of semi-transparent black/white)
+- Layer 3: Selective outline — use \`apply_outline\` (\`style: "sel_out"\`, \`connectivity: "cardinal"\`) or hand-tint in the darkest shadow color (${palette.colors[0].hex})
 
 ### 4. Drawing approach
 Center of canvas: (${cx}, ${cy})
 
 For pixel art at ${width}×${height}:
-- Use \`draw_pixels\` (batch) for all fill areas — much faster than draw_pixel
-- Use \`draw_line\` for clean edges
-- Use \`draw_ellipse\` for round shapes (heads, eyes, orbs)
-- Use \`draw_rect\` for boxy shapes (torso, platforms)
-- Use \`fill_area\` to flood-fill large same-color regions after outlining
+- Use \`draw_pixels\` or \`eval_gdscript\` for high-density shapes and clusters
+- Use \`draw_line\` / \`draw_curve\` with \`pixel_perfect: true\` for clean 1px contours without L-doubles
+- Use \`draw_ellipse\` / \`draw_polygon\` for round and organic silhouettes
+- Use \`draw_9slice\` for crisp beveled pixel-art UI frames and HUD elements
+- Use \`fill_area\` to flood-fill closed regions
 
 ### 5. Shading guide
-- Outline color: ${palette.colors[0].hex} (darkest)
+- Outline color: ${palette.colors[0].hex} (darkest chromatic shadow, avoid pure #000000 when possible)
 - Base/primary color: ${palette.colors[2]?.hex ?? palette.colors[1].hex}
-- Shadow: ${palette.colors[1]?.hex ?? palette.colors[0].hex}
-- Highlight: ${palette.colors[palette.colors.length - 1].hex} (lightest)
+- Shadow: ${palette.colors[1]?.hex ?? palette.colors[0].hex} (cooler hue-shifted)
+- Highlight: ${palette.colors[palette.colors.length - 1].hex} (warmer hue-shifted)
 
-### 6. Workflow reminder
-- After drawing each layer, call \`get_canvas_snapshot\` to verify the result
-- Use \`switch_cel\` to move between layers
-- Call \`export_image\` when done to save the result
+### 6. Workflow & QA reminder
+- After blocking the silhouette, call \`capture_canvas_image\` with \`mode: "silhouette"\` and \`dual_scale: true\`
+- After shading, run \`audit_pixel_art\` (\`return_overlay_image: true\`) and \`capture_canvas_image\` (\`mode: "value_check"\`) to verify cluster economy, zero banding, and crisp value hierarchy
+- For multi-frame animations, inspect with \`capture_contact_sheet\` and lock foot drift with \`align_cel\`
+- Call \`export_godot_spriteframes\`, \`export_aseprite_json\`, or \`export_image\` when ready
 
 ### 7. Pixel art best practices
-- Keep outlines 1px thick
-- Use no more than ${Math.min(palette.colors.length, 6)} colors for ${width}≤16px sprites
-- Light source typically comes from top-left
-- Avoid isolated single pixels ("pixel noise")
-- Mirror/symmetry works well for characters — draw half then mirror with draw_pixels`;
+- Keep outlines 1px thick and avoid 2×2 L-corner doubles
+- Use no more than ${Math.min(palette.colors.length, 8)} colors for ${width}≤16px sprites
+- Anchor lighting consistently (e.g. top-left) — never pillow-shade around the silhouette
+- Keep interior color-orphan rate under 5% (prefer clean 2–4px clusters over scattered 1px noise)`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -469,7 +469,7 @@ export function registerAiHelperTools(server: McpServer): void {
 
       let plan = `# 🏞️ Scene Composition Plan: "${description}"\n\n`;
       plan += `## 📐 Framing & Canvas Dimensions\n`;
-      plan += `- **Resolution**: ${width}×${height} pixels\n`;
+      plan += `- **Resolution**: ${width}×${height} pixels (Suggested palette: \`${paletteKey}\`)\n`;
       plan += `- **Horizon Line**: Y = ${horizonY} (Sky: ${skyHeight} px, Ground/Water: ${groundHeight} px)\n`;
       plan += `- **Rule of Thirds Focal Points**:\n`;
       plan += `  - Primary focal region: (${Math.round(width * 0.67)}, ${Math.round(height * 0.67)})\n`;
@@ -584,6 +584,11 @@ export function registerAiHelperTools(server: McpServer): void {
           report += `- **Unique Colors (union)**: ${d.union_unique_color_count} (${(d.union_unique_colors as string[]).slice(0, 32).join(", ")}${(d.union_unique_colors as string[]).length > 32 ? ", ..." : ""})\n`;
           report += `- **Total Enclosed Holes**: ${d.total_holes === 0 ? "✅ 0" : `⚠️ ${d.total_holes}`}\n`;
           report += `- **Total Stray/Orphan Pixels**: ${d.total_stray_pixels === 0 ? "✅ 0" : `⚠️ ${d.total_stray_pixels}`}\n`;
+          if (check_orphans && d.total_interior_color_orphans !== undefined) {
+            const meanRate = Number(d.mean_orphan_rate_pct ?? 0);
+            const totalInt = Number(d.total_interior_color_orphans ?? 0);
+            report += `- **Total Interior Color Orphans**: ${totalInt === 0 ? "✅ 0" : `⚠️ ${totalInt}`} (mean orphan rate: ${meanRate}%)\n`;
+          }
 
           if (d.palette_name !== undefined) {
             if (d.palette_compliant) {
@@ -606,7 +611,8 @@ export function registerAiHelperTools(server: McpServer): void {
             const b = fr.bounds as { x: number; y: number; width: number; height: number };
             const issues: string[] = [];
             if (Number(fr.enclosed_hole_count) > 0) issues.push(`${fr.enclosed_hole_count} hole(s)`);
-            if (Number(fr.stray_pixel_count) > 0) issues.push(`${fr.stray_pixel_count} orphan(s)`);
+            if (Number(fr.stray_pixel_count) > 0) issues.push(`${fr.stray_pixel_count} stray(s)`);
+            if (Number(fr.interior_color_orphan_count) > 0) issues.push(`${fr.interior_color_orphan_count} color orphan(s) (${fr.orphan_rate_pct}%)`);
             if (fr.palette_compliant === false) issues.push(`${fr.off_palette_pixel_count} off-palette px`);
             const status = issues.length === 0 ? "✅" : `⚠️ ${issues.join(", ")}`;
             report += `- Frame ${fr.frame}: ${status} | ${fr.non_transparent_pixels} px | ${fr.unique_color_count} colors | bbox (${b.x},${b.y}) ${b.width}×${b.height}\n`;
@@ -656,15 +662,23 @@ export function registerAiHelperTools(server: McpServer): void {
         }
 
         if (d.stray_pixel_count === 0) {
-          report += `- **Stray/Orphan Pixels**: ✅ None detected\n`;
+          report += `- **Floating Stray Pixels**: ✅ None detected\n`;
         } else {
-          report += `- **Stray/Orphan Pixels**: ⚠️ Found ${d.stray_pixel_count} orphan pixel(s):\n`;
+          report += `- **Floating Stray Pixels**: ⚠️ Found ${d.stray_pixel_count} stray pixel(s):\n`;
           for (const s of d.stray_pixels.slice(0, 15)) {
             report += `  - (${s.x}, ${s.y}) color: ${s.color}\n`;
           }
           if (d.stray_pixel_count > 15) {
             report += `  - ... and ${d.stray_pixel_count - 15} more\n`;
           }
+        }
+
+        if (check_orphans && d.orphan_rate_pct !== undefined) {
+          const orphanRate = Number(d.orphan_rate_pct);
+          const interiorOrphans = Number(d.interior_color_orphan_count ?? 0);
+          const ditherPx = Number(d.dither_checker_pixels ?? 0);
+          const orphanIcon = orphanRate <= 5.0 ? "✅" : "⚠️";
+          report += `- **Interior Color Orphans**: ${orphanIcon} ${interiorOrphans} pixel(s) (${orphanRate}% total orphan rate, ${ditherPx} dither px excluded)\n`;
         }
 
         return {
